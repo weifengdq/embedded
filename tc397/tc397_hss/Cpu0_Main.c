@@ -129,15 +129,17 @@ void core0_main(void)
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg7, &cnt7, TIME_INFINITE);
     }
 
-    /* HSS sense nets P40.0..7 are input-only balls: monitor as inputs */
+    /* HSS0 control pins were fly-wired from P40 to real GPOs (2026-11-27):
+     * IN0=P34.3 DEN=P34.4 DSEL=P33.14 IN1=P33.15 -> push-pull outputs, low.
+     * HSS1 stays on P40.4..7 (input-only balls): monitor as inputs. */
     {
-        const char *msg8 = "HSS init (P40.0..7 inputs, board pulldowns)...\r\n";
+        const char *msg8 = "HSS init (HSS0 P34.3/34.4/33.14/33.15 outputs, HSS1 P40 inputs)...\r\n";
         Ifx_SizeT cnt8 = strlen(msg8);
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg8, &cnt8, TIME_INFINITE);
     }
     Hss_Init();
     {
-        const char *msg9 = "HSS ready (P40 input-only, try 'hss')\r\n";
+        const char *msg9 = "HSS ready (HSS0 fly-wire GPO, HSS1 monitor-only, try 'hss')\r\n";
         Ifx_SizeT cnt9 = strlen(msg9);
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg9, &cnt9, TIME_INFINITE);
     }

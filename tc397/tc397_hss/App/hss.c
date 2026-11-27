@@ -1,28 +1,45 @@
-/* TC397 P40 GPIO driver for 2x WINSEMI WSTD6020AN high-side switches.
+/* TC397 GPIO driver for 2x WINSEMI WSTD6020AN high-side switches.
  *
- * SILICON LIMITATION (TC397 LFBGA292, confirmed 2026-09-16):
- * P40.0..P40.7 are INPUT-ONLY balls (datasheet pin type "I", buffer
- * "S/HighZ", no "O" row; user manual emergency-stop chapter: "P40.x ...
- * analog input ANx overlayed with GPI"). There is NO digital output driver.
- * IOCR accepts output mode and OMR/OUT latches set, but the ball never
- * moves (AN24=G3CH0 reads ~12mV with latch high or low; internal pull-up
- * works, push-pull high does not). Board pulldowns hold the nets at 0V.
- * => The HSS IN/DEN/DSEL nets CANNOT be driven from P40; board rework
- * (fly-wire from true GPO pins) is required to switch the HSS on.
+ * HISTORY
+ *   2026-09-16: HSS0/HSS1 control pins were all on P40.0..P40.7. On TC397
+ *     LFBGA292 those balls are INPUT-ONLY (datasheet pin type "I", buffer
+ *     "S/HighZ"; no output driver), so the switches could not be driven.
+ *   2026-11-27: board rework (user fly-wires). HSS0 control inputs moved to
+ *     real GPOs: IN0=P34.3, DEN=P34.4, DSEL=P33.14, IN1=P33.15. HSS1 is
+ *     still on P40.4..7 and remains monitor-only.
  *
- * Until rework, this driver keeps P40.0..7 as INPUTS (board pulldown
- * defines the level) so `hss` status honestly reports net levels, and the
- * IS sense path (AN14/15, off-state ~0V) stays characterized. The set APIs
- * still poke the OMR latch (harmless, no ball effect); callers print the
- * input-only notice with the readback.
+ * HSS0 pins are configured push-pull, all low after init (OUT off, IS Hi-Z,
+ * DSEL=ch0). HSS1 pins stay no-pull inputs so the hss shell command honestly
+ * reports the board net levels (unchanged behaviour for that device).
+ * Set APIs always write the OMR latch: for HSS0 that drives the ball, for
+ * HSS1 it is harmless (pin stays an input; only the latch/IN readback moves).
  */
 #include "hss.h"
 #include "IfxPort.h"
 
-/* P40 pin indices for [dev][signal]. IN has 2 channels per dev. */
-static const uint8 s_InPin[2][2]  = {{0, 3}, {4, 7}};
-static const uint8 s_DenPin[2]    = {1, 5};
-static const uint8 s_DselPin[2]   = {2, 6};
+typedef struct
+{
+    Ifx_P *port;
+    uint8  pin;
+    uint8  outputCapable;
+} Hss_HwPin;
+
+/* HSS0 = fly-wired GPOs (2026-11-27), HSS1 = original input-only P40 pins. */
+static const Hss_HwPin s_InPin[2][2] =
+{
+    { {&MODULE_P34,  3, 1}, {&MODULE_P33, 15, 1} },
+    { {&MODULE_P40,  4, 0}, {&MODULE_P40,  7, 0} },
+};
+static const Hss_HwPin s_DenPin[2] =
+{
+    {&MODULE_P34,  4, 1},
+    {&MODULE_P40,  5, 0},
+};
+static const Hss_HwPin s_DselPin[2] =
+{
+    {&MODULE_P33, 14, 1},
+    {&MODULE_P40,  6, 0},
+};
 
 /* 1ms tick from Cpu0_Main.c */
 extern volatile uint32 g_TickCount_1ms;
@@ -32,40 +49,121 @@ static int Hss_ValidDevCh(uint8 dev, uint8 ch)
     return (dev < HSS_DEV_COUNT) && (ch < HSS_CH_COUNT);
 }
 
+static const Hss_HwPin *Hss_PinPtr(uint8 dev, uint8 sig)
+{
+    if (dev >= HSS_DEV_COUNT)
+    {
+        return 0;
+    }
+    switch (sig)
+    {
+        case HSS_SIG_IN0:  return &s_InPin[dev][0];
+        case HSS_SIG_IN1:  return &s_InPin[dev][1];
+        case HSS_SIG_DEN:  return &s_DenPin[dev];
+        case HSS_SIG_DSEL: return &s_DselPin[dev];
+        default:           return 0;
+    }
+}
+
+static uint8 Hss_PortNo(const Ifx_P *port)
+{
+    if (port == &MODULE_P33)
+    {
+        return 33;
+    }
+    if (port == &MODULE_P34)
+    {
+        return 34;
+    }
+    if (port == &MODULE_P40)
+    {
+        return 40;
+    }
+    return 0;
+}
+
 void Hss_Init(void)
 {
-    uint8 dev, ch;
+    uint8 dev, sig;
 
-    /* Input-only balls: use no-pull inputs so the board pulldowns define
-     * the level (measured ~0V). Do NOT use outputs (no driver exists). */
+    /* 1) Pre-load the latches low before enabling any output driver, so the
+     *    HSS nets never see a high glitch during rework bring-up. */
     for (dev = 0; dev < HSS_DEV_COUNT; ++dev)
     {
-        for (ch = 0; ch < HSS_CH_COUNT; ++ch)
+        for (sig = 0; sig < HSS_SIG_COUNT; ++sig)
         {
-            IfxPort_setPinMode(&MODULE_P40, s_InPin[dev][ch],
-                               IfxPort_Mode_inputNoPullDevice);
+            const Hss_HwPin *p = Hss_PinPtr(dev, sig);
+
+            if (p != 0 && p->outputCapable)
+            {
+                IfxPort_setPinState(p->port, p->pin, IfxPort_State_low);
+            }
         }
-        IfxPort_setPinMode(&MODULE_P40, s_DenPin[dev],
-                           IfxPort_Mode_inputNoPullDevice);
-        IfxPort_setPinMode(&MODULE_P40, s_DselPin[dev],
-                           IfxPort_Mode_inputNoPullDevice);
     }
+
+    /* 2) HSS0: push-pull general-purpose output (3.3V CMOS), speed grade 1
+     *    (static control signals: slowest edge, least ringing/EMI).
+     *    HSS1: input-only balls, no-pull; board pulldowns define the level. */
+    for (dev = 0; dev < HSS_DEV_COUNT; ++dev)
+    {
+        for (sig = 0; sig < HSS_SIG_COUNT; ++sig)
+        {
+            const Hss_HwPin *p = Hss_PinPtr(dev, sig);
+
+            if (p == 0)
+            {
+                continue;
+            }
+            if (p->outputCapable)
+            {
+                IfxPort_setPinMode(p->port, p->pin,
+                                   IfxPort_Mode_outputPushPullGeneral);
+                IfxPort_setPinPadDriver(p->port, p->pin,
+                                        IfxPort_PadDriver_cmosAutomotiveSpeed1);
+            }
+            else
+            {
+                IfxPort_setPinMode(p->port, p->pin,
+                                   IfxPort_Mode_inputNoPullDevice);
+            }
+        }
+    }
+}
+
+int Hss_IsOutputCapable(uint8 dev)
+{
+    if (dev >= HSS_DEV_COUNT)
+    {
+        return 0;
+    }
+    return s_DenPin[dev].outputCapable ? 1 : 0;
+}
+
+int Hss_GetPinInfo(uint8 dev, uint8 sig, Hss_PinInfo *info)
+{
+    const Hss_HwPin *p = Hss_PinPtr(dev, sig);
+
+    if (p == 0 || info == 0)
+    {
+        return 0;
+    }
+    info->port          = Hss_PortNo(p->port);
+    info->pin           = p->pin;
+    info->outputCapable = p->outputCapable;
+    return (info->port != 0) ? 1 : 0;
 }
 
 int Hss_SetIn(uint8 dev, uint8 ch, uint8 on)
 {
+    const Hss_HwPin *p;
+
     if (!Hss_ValidDevCh(dev, ch))
     {
         return 0;
     }
-    if (on)
-    {
-        IfxPort_setPinHigh(&MODULE_P40, s_InPin[dev][ch]);
-    }
-    else
-    {
-        IfxPort_setPinLow(&MODULE_P40, s_InPin[dev][ch]);
-    }
+    p = &s_InPin[dev][ch];
+    IfxPort_setPinState(p->port, p->pin,
+                        on ? IfxPort_State_high : IfxPort_State_low);
     return 1;
 }
 
@@ -75,7 +173,8 @@ int Hss_GetIn(uint8 dev, uint8 ch)
     {
         return -1;
     }
-    return IfxPort_getPinState(&MODULE_P40, s_InPin[dev][ch]) ? 1 : 0;
+    return IfxPort_getPinState(s_InPin[dev][ch].port,
+                               s_InPin[dev][ch].pin) ? 1 : 0;
 }
 
 int Hss_SetDen(uint8 dev, uint8 on)
@@ -84,14 +183,8 @@ int Hss_SetDen(uint8 dev, uint8 on)
     {
         return 0;
     }
-    if (on)
-    {
-        IfxPort_setPinHigh(&MODULE_P40, s_DenPin[dev]);
-    }
-    else
-    {
-        IfxPort_setPinLow(&MODULE_P40, s_DenPin[dev]);
-    }
+    IfxPort_setPinState(s_DenPin[dev].port, s_DenPin[dev].pin,
+                        on ? IfxPort_State_high : IfxPort_State_low);
     return 1;
 }
 
@@ -101,7 +194,7 @@ int Hss_GetDen(uint8 dev)
     {
         return -1;
     }
-    return IfxPort_getPinState(&MODULE_P40, s_DenPin[dev]) ? 1 : 0;
+    return IfxPort_getPinState(s_DenPin[dev].port, s_DenPin[dev].pin) ? 1 : 0;
 }
 
 int Hss_SetDsel(uint8 dev, uint8 sel)
@@ -110,14 +203,8 @@ int Hss_SetDsel(uint8 dev, uint8 sel)
     {
         return 0;
     }
-    if (sel)
-    {
-        IfxPort_setPinHigh(&MODULE_P40, s_DselPin[dev]);
-    }
-    else
-    {
-        IfxPort_setPinLow(&MODULE_P40, s_DselPin[dev]);
-    }
+    IfxPort_setPinState(s_DselPin[dev].port, s_DselPin[dev].pin,
+                        sel ? IfxPort_State_high : IfxPort_State_low);
     return 1;
 }
 
@@ -127,7 +214,7 @@ int Hss_GetDsel(uint8 dev)
     {
         return -1;
     }
-    return IfxPort_getPinState(&MODULE_P40, s_DselPin[dev]) ? 1 : 0;
+    return IfxPort_getPinState(s_DselPin[dev].port, s_DselPin[dev].pin) ? 1 : 0;
 }
 
 int Hss_SelectDiag(uint8 dev, uint8 ch)

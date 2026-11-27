@@ -7,39 +7,73 @@
 extern "C" {
 #endif
 
-/* Board mapping: two WINSEMI WSTD6020AN (HSS0/HSS1), controlled via P40.x.
- * All 8 pins are 5V-domain GPIO outputs from TC397 (3V/5V CMOS compatible
- * inputs on the HSS side).
+/* Board mapping (fly-wire rework, 2026-11-27).
  *
- *   HSS0_IN0  P40.0 (shares pin with AN24, 5V domain)
- *   HSS0_DEN  P40.1 (shares pin with AN25)
- *   HSS0_DSEL P40.2 (shares pin with AN26)
- *   HSS0_IN1  P40.3 (shares pin with AN27)
- *   HSS1_IN0  P40.4 (shares pin with AN32)
- *   HSS1_DEN  P40.5 (shares pin with AN33)
- *   HSS1_DSEL P40.6 (shares pin with AN36)
- *   HSS1_IN1  P40.7 (shares pin with AN37)
+ * HSS0 (U30, WSTD6020AN) -- control inputs re-wired from the input-only
+ * P40 balls to normal 3.3V GPIO pins (all with O0 push-pull drivers on
+ * TC397 LFBGA292):
  *
- * INx: output switch control (high = OUT on).
- * DEN: diagnostic enable, active high (high = IS pin active, low = IS Hi-Z).
+ *   HSS0_IN0  P34.3   (SLOW pad, O0)
+ *   HSS0_DEN  P34.4   (SLOW pad, O0)
+ *   HSS0_DSEL P33.14  (FAST pad, O0)
+ *   HSS0_IN1  P33.15  (SLOW pad, O0)
+ *
+ * HSS1 (U31) is still on the original P40 balls and those are INPUT-ONLY
+ * on TC397 LFBGA292 (datasheet pin type "I", no output driver), so HSS1
+ * can only be monitored, not driven (unchanged from the 2026-09-16 result):
+ *
+ *   HSS1_IN0  P40.4   HSS1_DEN  P40.5   HSS1_DSEL P40.6   HSS1_IN1 P40.7
+ *
+ * INx:  output switch control (high = OUT on).
+ * DEN:  diagnostic enable, active high (high = IS pin active, low = IS Hi-Z).
  * DSEL: IS multiplexer address (low = ch0, high = ch1).
- * IS: sense current output, 1K to GND on board -> Vis = Iis * 1K.
- *     AN14 = HSS0 IS, AN15 = HSS1 IS (see adc table).
+ * IS:   sense current output, 1K to GND on board -> Vis = Iis * 1K.
+ *       AN14 = HSS0 IS, AN15 = HSS1 IS (EVADC G1CH6/G1CH7, 47K+3K net).
  */
 #define HSS_DEV_COUNT   (2)
 #define HSS_CH_COUNT    (2)
 
+/* Signal identifiers for Hss_GetPinInfo() */
+#define HSS_SIG_IN0     (0)
+#define HSS_SIG_DEN     (1)
+#define HSS_SIG_DSEL    (2)
+#define HSS_SIG_IN1     (3)
+#define HSS_SIG_COUNT   (4)
+
 /* Sense resistor on board (IS -> 1K -> GND) */
 #define HSS_RIS_OHM     (1000.0f)
 
-/* Typical current-sense ratios Iout/Iis (Vden=5V), see datasheet */
-#define HSS_K0          (1560.0f)   /* Iout = 50mA, +/-15% */
+/* Current-sense ratios Iout/Iis (Vden=5V), datasheet typical values.
+ * The board schematic note lists K~715 @50mA / 2080 @0.5A / 2485 @2A /
+ * 2560 @4A / 2630 @7A, which CONTRADICTS the datasheet K0=1560 @50mA.
+ * Measured 2026-11-27 (26V/500R -> Iout~52mA -> AN14 ext~38mV):
+ * implied K = Iout/Iis ~ 1350, i.e. the datasheet K0=1560 (+/-15%) is the
+ * right one and the schematic 715 note is wrong for this part.
+ * Both K0 candidates are still printed by the shell for transparency. */
+#define HSS_K0          (1560.0f)   /* Iout = 50mA, +/-15% (datasheet) */
+#define HSS_K0_ALT      (715.0f)    /* Iout = 50mA (board schematic note) */
 #define HSS_K1          (2500.0f)   /* Iout = 0.5A, +/-5% */
 #define HSS_K2          (2630.0f)   /* Iout = 2A/4A/7A, +/-3% */
 
-/* Safe state: P40.0..7 are input-only balls, kept as no-pull inputs;
- * board pulldowns hold HSS IN/DEN low (OUT off, IS Hi-Z). */
+/* Pin description (port number 33/34/40 so the shell can dump registers
+ * without exposing iLLD SFR types in this header). */
+typedef struct
+{
+    uint8 port;           /* 33, 34 or 40 */
+    uint8 pin;            /* pin index inside the port */
+    uint8 outputCapable;  /* 1 = real GPO, 0 = P40 input-only ball */
+} Hss_PinInfo;
+
+/* Configure the control pins: HSS0 = push-pull outputs, all low (safe);
+ * HSS1 = no-pull inputs (board pulldowns define the level). */
 void Hss_Init(void);
+
+/* 1 if this device's IN/DEN/DSEL pins are true GPOs (HSS0 after rework),
+ * 0 for the input-only P40 group (HSS1). */
+int Hss_IsOutputCapable(uint8 dev);
+
+/* Fetch one control pin description. sig = HSS_SIG_*. Returns 0 on bad args. */
+int Hss_GetPinInfo(uint8 dev, uint8 sig, Hss_PinInfo *info);
 
 /* IN control: dev 0..1, ch 0..1, on 0/1. Returns 0 on bad args, 1 on OK. */
 int Hss_SetIn(uint8 dev, uint8 ch, uint8 on);
