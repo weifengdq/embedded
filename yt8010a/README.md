@@ -204,9 +204,9 @@ CubeMX 只用于生成最小工程 (后续手改, 不再回写); 配置见 `stm3
 
 不想装工具链/编译的话, 可以直接烧录仓库里的预编译固件
 [hex/stm32h723_yt8010a.hex](hex/stm32h723_yt8010a.hex) (与本文源码同版本, Debug 构建,
-2026-11-30 12:20; text 142556 B / data 456 B):
+2026-11-30 12:20; 393420 字节 / 8948 行, 即 Flash 镜像 143068 B):
 
-    sha256: 1ff5f4e435bc408d2fbaefcd2ae37cffab1c65f6f78e208d118f0264509a3d1f
+    sha256: 59b3e208fa8e3687ff0532d3ef2825c21ce9b5b3dac269e8ea3ccccab3e13ca0
 
 **STM32CubeProgrammer** (图形界面: 选 SWD → 连接 → 打开 hex → Download; 命令行):
 
