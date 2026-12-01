@@ -332,6 +332,10 @@ YT8010A 必须在复位释放约 10ms 之后做初始化配置 (应用说明 3 �
 - 长稳: **1000 包 ping (207s) 0% 丢包, RTT avg 0.367ms / max 5.17ms**;
   **iperf2 30s: 340MB, 94.9 Mbit/s 稳定**
 
+30s iperf2 实测截图 (主机 `iperf -c 192.168.0.68 -p 5001 -t 30`):
+
+![iperf 30s](README.assets/yt8010a-iperf30s.jpg)
+
 ## nINT / LED 专题
 
 手册里 pin5 = **LED_N/INT_N** 双功能脚 (开漏, 低有效), 默认 `ext 0x4001[14]=0` 为 LED。
