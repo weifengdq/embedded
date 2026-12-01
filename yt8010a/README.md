@@ -7,6 +7,7 @@
   - [单板接线](#单板接线)
   - [CubeMX / 时钟 / RMII2](#cubemx--时钟--rmii2)
   - [工程与构建烧录](#工程与构建烧录)
+  - [直接烧录验证 (预编译 hex)](#直接烧录验证-预编译-hex)
   - [PHY 初始化序列](#phy-初始化序列)
   - [寄存器访问方式](#寄存器访问方式)
   - [实测: 识别与链路](#实测-识别与链路)
@@ -121,8 +122,11 @@ MDI (隔直/CMC/连接器) 区:
 
 > 注: Motorcomm 官方参考设计、数据手册、应用说明 PDF 均为原厂版权资料, 未放入本仓库;
 > 本仓库只附带本最小系统板的原理图 `yt8010a_sch.pdf`。官方资料请向原厂获取。
-
 ## 单板接线
+
+实测接线 (STLINK-V3 + STM32H723 + YT8010A 最小系统板 + 100BASE-T1↔RJ45 转换盒):
+
+![wiring](README.assets/yt8010a-wiring.jpg)
 
 | 功能         | STM32H723 引脚 | YT8010A       |
 | :----------- | :------------- | :------------ |
@@ -195,6 +199,41 @@ CubeMX 只用于生成最小工程 (后续手改, 不再回写); 配置见 `stm3
 注意: **不要在初始化阶段跑 CSD 线缆诊断**。最初版本在 `low_level_init` 里做 CSD,
 会让 PHY 进入 CSD 状态并把建链拖到 6.5s 且数据通道异常; 改为只在 `cable` 命令里按需
 执行后, 复位到 link up 只需约 100ms (见上面 `t=101 ms`)。
+
+## 直接烧录验证 (预编译 hex)
+
+不想装工具链/编译的话, 可以直接烧录仓库里的预编译固件
+[hex/stm32h723_yt8010a.hex](hex/stm32h723_yt8010a.hex) (与本文源码同版本, Debug 构建,
+2026-11-30 12:20; text 142556 B / data 456 B):
+
+    sha256: 1ff5f4e435bc408d2fbaefcd2ae37cffab1c65f6f78e208d118f0264509a3d1f
+
+**STM32CubeProgrammer** (图形界面: 选 SWD → 连接 → 打开 hex → Download; 命令行):
+
+    STM32_Programmer_CLI -c port=SWD -w yt8010a/hex/stm32h723_yt8010a.hex -v -rst
+
+**openocd** (STLINK-V3):
+
+    openocd -f interface/stlink.cfg -f target/stm32h7x.cfg -c "program yt8010a/hex/stm32h723_yt8010a.hex verify reset exit"
+
+**st-flash**:
+
+    st-flash --format ihex write yt8010a/hex/stm32h723_yt8010a.hex
+
+烧录后的固定配置 (与 hex 一致):
+
+| 项目 | 值 |
+| :--- | :--- |
+| MAC | `02:00:00:11:03:05` |
+| IP / 掩码 / 网关 | `192.168.0.68` / `255.255.255.0` / `192.168.0.1` |
+| 串口 (STLINK-V3 VCP) | 921600 8N1, 复位后输出 `YT8010A PHYAD=2 ...` / `ETH link up ...` |
+| 服务 | UDP echo 7, TCP iperf2 5001, letter-shell 命令 (见 [命令列表](#命令列表)) |
+
+验证: 主机设同网段地址 (如 `192.168.0.1/24`) → `ping 192.168.0.68` →
+`iperf -c 192.168.0.68 -p 5001 -t 10`。
+
+> hex 由 `stm32h723_yt8010a/` 同版本源码的 ELF 用 `arm-none-eabi-objcopy -O ihex` 生成;
+> 需要改 IP/MAC 或做特性测试时请用源码重新编译。
 
 ## PHY 初始化序列
 
@@ -561,7 +600,6 @@ RTC 初始化、时间戳抓取、PTP 中断等按应用说明 9 章的序列实
 
 串口: 板 LPUART1 (PA9/PA10) 921600 8N1, 经 STLINK-V3 的 VCP (/dev/ttyACM0);
 也可直接用 `scripts/serial.py` 读取。
-
 ## 风险 假设 未测试项
 
 **风险 / 注意事项**
@@ -590,12 +628,14 @@ RTC 初始化、时间戳抓取、PTP 中断等按应用说明 9 章的序列实
 - External loopback 的 AFE 数据路径 (link down 时 MAC 停止, 未做强制 MAC 运行)
 - 长线束/EMC/温度/功耗、极性反接 (polarity swap) 的物理验证
 
+
 ## 文件结构
 
     yt8010a/
     ├── README.md                     本文件
     ├── README.assets/                实物照片 / 原理图渲染图
     ├── yt8010a_sch.pdf               本最小系统板原理图 (唯一随仓库的 PDF)
+    ├── hex/                          预编译固件 (stm32h723_yt8010a.hex, 可直接烧录)
     ├── docs/
     │   ├── yt8010a_board_hardware.md 本板硬件说明 (电源/晶振/strap/LED/MDI/排针)
     │   ├── yt8010a_register_map.md   寄存器/时序参考 (带页码, 69 表)
