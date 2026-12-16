@@ -5,11 +5,13 @@
  *
  * Pin voltage: raw * 5.0 / 4096 (VREF = VDDM = 5V from TLF35584 VREF).
  * 47K+3K divider channels also show external voltage = pin * 50/3.
- * HW_VERSION (VUC divider on rev B: R35 10K + R36 2K) shows VUC equivalent
- * = pin * 6.  The old rev A board used R35 10K + R36 1K -> pin * 11.
+ * HW_VERSION (VUC divider) shows VUC equivalent using the ratio selected by
+ * board revision (SCU_CHIPID, board.h): rev B R35 10K + R36 2K -> pin * 6;
+ * rev A old board R35 10K + R36 1K -> pin * 11.
  */
 #include "shell.h"
 #include "adc.h"
+#include "board.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -73,7 +75,9 @@ static int cmd_adc(int argc, char *argv[])
     {
         Adc_PrintOne(shell, an);
     }
-    shellPrint(shell, "VREF=5.0V(12bit); ext=pin*50/3 (47K+3K); HW_VERSION vuc~=pin*6 (rev B 10K+2K)\r\n");
+    shellPrint(shell, "VREF=5.0V(12bit); ext=pin*50/3 (47K+3K); HW_VERSION vuc~=pin*%u (%s)\r\n",
+               (unsigned)((Board_Detect(SCU_CHIPID.U) == Board_Rev_A) ? 11u : 6u),
+               (Board_Detect(SCU_CHIPID.U) == Board_Rev_A) ? "rev A 10K+1K" : "rev B 10K+2K");
     return 0;
 }
 

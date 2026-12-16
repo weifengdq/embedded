@@ -403,7 +403,18 @@ static int sd_cmd_init(Shell *sh)
     FRESULT fr;
 
     shellPrint(sh, "sd init: CD P10.7=%d ...\r\n", sd_cd_level());
-    ds = disk_initialize(0);
+    /* Make `sd init` idempotent: full disk_initialize() fails with 0x05 if the
+     * card is already initialised in this boot (`sd init` twice, or after
+     * selftest).  Reuse the live card if disk_status() says it is ready. */
+    ds = disk_status(0);
+    if (ds & STA_NOINIT)
+    {
+        ds = disk_initialize(0);
+    }
+    else
+    {
+        shellPrint(sh, "already initialised (reuse, disk_initialize skipped)\r\n");
+    }
     shellPrint(sh, "disk_initialize(0) -> 0x%02X%s\r\n", (unsigned)ds,
                (ds & STA_NOINIT) ? " (NOT READY - no card?)" : "");
     if (ds & STA_NOINIT)

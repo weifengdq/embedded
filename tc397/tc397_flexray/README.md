@@ -11,6 +11,9 @@ FlexRay 总线（经 2 片 NCV7383 收发器），互相冷启动、同步并交
 * 串口：`/dev/ttyACM0`（1a86:55d3），921600-8N1；DAP MiniWiggler `058b:0043` 仅用于下载
 * 实测状态：**`fr test 10` 双向 20/20 OK，PASS**（§7）；板上为 Debug 版。rev B 四片 NCV7383
   全贴片后的 A+B 双通道支持与实测见 **§14**（2026-12-16，219/219 检查 PASS）
+* **原版 Rev A / 新版 Rev B 自动适配**：`Cpu0_Main.c` 按 SCU_CHIPID 设置默认通道模式——
+  rev A（`0xAF239793`）默认 **A-only**（仅 2 片 A 通道收发器），rev B（`0x8F239793`）默认 **A+B**
+  （4 片全贴）。`fr mode ab|a|b` / `fr test n a|b|ab` 仍可手动覆盖。
 
 ---
 
@@ -61,8 +64,9 @@ FlexRay 总线（经 2 片 NCV7383 收发器），互相冷启动、同步并交
 | 调试串口 | P14.0/P14.1 | ASCLIN0，921600 | 与 FlexRay 引脚无冲突（不同 pin） |
 | LED | P13.0 | 低=亮，1 Hz 心跳 | 同 uart 基线 |
 
-* 两路 A 通道（FR0A/FR1A）在板上连在一起自收发；B 通道未贴片，软件只配 A
- （`SUCC1.CCHA=1/CCHB=0`，RX header 只有 `channelAFiltered`）。
+* 原版 Rev A：两路 A 通道（FR0A/FR1A）在板上连在一起自收发；B 通道的 2 片 NCV7383 未贴片，
+  默认只配 A（`SUCC1.CCHA=1/CCHB=0`，RX header 只有 `channelAFiltered`）。
+  新版 Rev B：4 片全贴，A-A / B-B 相连，默认 A+B（`CCHA=1/CCHB=1`），见 §14。
 * 收发器 strapping（免 SPI）：`BGE/STBN/SCK`=3.3 V（Normal + 发送使能），
   `CSN`=GND（TrackMode），`SDO/ERRN` 悬空。
 

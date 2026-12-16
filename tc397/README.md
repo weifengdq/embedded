@@ -33,26 +33,50 @@
 
 ![7f9c1a57-21ed-40f0-a21b-5ddbe8f37818](README.assets/7f9c1a57-21ed-40f0-a21b-5ddbe8f37818.png)
 
+TC397 开发板有两个硬件版本，本仓库的源码、自测固件和文档**同时支持原版 Rev A 与新版 Rev B**（`tc397_selftest` 同一份固件上电读取 SCU_CHIPID 自动识别板版本，ADC `HW_VERSION` 自动切换 ×11/×6，FlexRay 默认通道按版本自动选择）：
+
+| 版本 | 主控 / ChipID | PCB | 主要差异 |
+| --- | --- | --- | --- |
+| **原版 Rev A** | SAK-TC397XX-256F300S BD / SAK-TC397XP-256F300S BD，ChipID `0xAF239793` | 4 层板，单面贴装 | FlexRay 仅贴 2 片 A 通道 NCV7383；LIN 收发器 GND 漏接、高边开关控制脚在 P40.x(input-only) 不可用；ADC AN23 R36=1K（VUC=pin×11）；32GB TF 卡实测 |
+| **新版 Rev B** | SAL-TC397XXP-256F300S BD，ChipID `0x8F239793` | 6 层板 | **4 片 NCV7383 全贴（FlexRay A+B）**；TLIN1024 GND1/GND2 全部接地（11 路 LIN）；高边开关改普通 GPO（4 路）；ADC AN23 R36=2K（VUC=pin×6）；64GB TF 卡实测 |
+
+**新版 Rev B 实物照片**：
+
+![TC397 Rev B 正面](README.assets/PixPin_2026-12-16_16-27-11.jpg)
+
+![TC397 Rev B 背面](README.assets/PixPin_2026-12-16_16-25-47.jpg)
+
+**原理图 / 硬件资料**：
+
+- 原版 Rev A 原理图：[tc397_1_ref_sch.pdf](tc397_1_ref_sch.pdf)，丝印图：[tc397_1_top.pdf](tc397_1_top.pdf)
+- 新版 Rev B 原理图：[tc397_rev_b_refsch.pdf](tc397_rev_b_refsch.pdf)
+- 3D STEP：[tc397_1.step](tc397_1.step)，引脚映射：[tc397_1_pinmapper_260923.csv](tc397_1_pinmapper_260923.csv)
+
 TC397 开发板, 汽车总线评估板: 
 
-- 英飞凌 TC397: SAK-TC397XP-256F300S 或 SAK-TC397XX-256F300
+- 英飞凌 TC397: 原版 SAK-TC397XX/XP-256F300S BD，新版 SAL-TC397XXP-256F300S BD
 - 裕泰微 YT8011AN, 1000BASE-T1, 因为 NXP TJA112x 没有资料, TI DP83x 又太贵, 国产的成了唯一选择, 用下来其实还不错
 - 千兆车载以太网连接器 泰科TE 2304372-1
 - 泰科TE 40P连接器 1318384-2:
   - 12xCANFD, 1x TCAN1043A + 11x TCAN1044A, 都能支持到 8Mbits/s
   - 1x 10BASE-T1S, MicroChip LAN8651, SPI-10BASET1S
-  - 2x FlexRay(ChA), ONSEMI NCV7383, 因为 TJA108x 价格起飞, 用安森美的平替
+  - FlexRay ONSEMI NCV7383（原版 2x ChA；新版 4x ChA+ChB）
   - 12V/24V 电源供电
 - TLF35584
 - 拨码开关: 设置 CAN 10BASE-T1S FlexRay 终端电阻, TLF35584 Test Mode, TC397 HWCFG 等.
 - TF卡座, USB串口CH343, 树莓派兼容40P扩展口
 - 1.27 2x5P 调试口(DAP miniWiggler 调试器)
-- 四层板单面贴装
+- 原版四层板单面贴装；新版六层板
 - 原理图和测试工程开源在 https://github.com/weifengdq/embedded
-- **注意**: 
+- **原版 Rev A 注意（仅原版；新版 Rev B 已修复）**:
   - **主图左侧两个接口(32P+24P, LIN 和 高边开关)因设计问题不可用**, 其它功能正常
   - 板上有一根TLF35584 VCI引脚的飞线
   - 通道B的两片FlexRay收发器(NCV7383)未焊接, 如有需要可自行焊接, 板上只焊了2片通道A的
+- **新版 Rev B 注意**:
+  - TLIN1024 的 GND1(pin19)/GND2(pin14) 均已接地，但 LIN 的 VBATL 供电改由 **LIN0 连接器引脚的 `12V_LIN0` 经 D74 提供**（D27 不贴），使用 LIN 功能时需在该引脚供 12V（或按需补焊 D27）
+  - 高边开关 WSTD6020AN：HSS0/U30 = HSS0_IN0 P34.3、HSS0_DEN P34.4、HSS0_DSEL P33.14、HSS0_IN1 P33.15；HSS1/U31 = HSS1_IN0 P33.2、HSS1_DEN P33.3、HSS1_DSEL P32.4、HSS1_IN1 P23.0；IS 仍为 AN14/AN15（HSS0..3 负载 1K/500/333/250Ω 已测）
+  - AN23 分压 R36 由 1K 改 2K（`VUC = pin × 6`）；`tc397_selftest` 按 ChipID 自动切换，无需改代码
+  - FlexRay 4 片 NCV7383 全贴：FR0B 用 P02.2/P02.5/P02.3，FR1B 用 P14.5/P14.6/P14.7；`tc397_selftest` 默认自测 A 通道，A+B 见 `tc397_flexray`（`fr init` 在 Rev B 默认 A+B，Rev A 默认 A-only）
 
 ## Github链接
 
@@ -62,12 +86,22 @@ TC397 开发板, 汽车总线评估板:
 - tc397_can_x12
 - tc397_flexray
 - tc397_lan8651_t1s
+- tc397_lin_x11, 11 路 LIN（原版需 GND 飞线修复，新版 Rev B 全部可用）
+- tc397_hss, 4 路高边开关（Rev B 引脚；原版需飞线）
 - tc397_lwip_iperf
 - tc397_sdmmc
 - tc397_tlf35584
 - tc397_uart_lettershell
 - tc397_selftest, 自测工程, 上面几个外设的集合体, 里面有 lwip 双网卡(1GT1+10T1S) 的适配, 可供参考.
-- 其它工程(_0 _lin _hss)不适合本板子, 不用关心.
+- 其它工程(_0)不适合本板子, 不用关心.
+
+### 预编译自测固件（Release，免编译直接烧录）
+
+- **[tc397/hex/tc397_selftest.hex](hex/tc397_selftest.hex)**：`tc397_selftest` GCC13 Release 预编译固件（1,861,744 字节（LF 换行），SHA256 `384bd5b84a58b04505a57529b8b88be724af69ab320dee90a8c02f0b6d2065a6`），**同一份 hex 同时支持原版 Rev A 和 Rev B**（按 ChipID 自动识别）。
+  - Windows：用 ADS 自带的 `AURIXFlasher.exe` 选择该 hex 烧录；Linux：`aurix_flasher -hex tc397_selftest.hex -id 0 -freq 1000000 -opt off -ver on -start on`。
+  - 烧录后调试串口 ASCLIN0（P14.0/P14.1）921600-8N1；`selftest all` 自检、`bench` 板端吞吐、`adc` 看 ADC；网络测试见 [自测工程](#自测工程)。
+  - 重新构建：`cd tc397_selftest && ./build.sh build --build-type Release --build-dir build/gcc-rel`（Ubuntu 26.04 + tricore-gcc 13.4.1）。
+- 各外设独立工程同样支持 Release 构建：`./build.sh build --build-type Release --build-dir build/gcc-rel`。
 
 **板子适配的外壳**: [分体式铝合金壳体带耳113*40*120 本色喷砂阳极氧化 | 嘉立创FA](https://www.jlcfa.com/item/1152581151218.html), step文件搭配接插件模型可以用于自行设计外壳开孔.
 
@@ -1108,8 +1142,8 @@ Return: 0, 0x00000000
 为了方便出厂测试, 编写了自测工程, 把上面外设的工程合成了一个工程 **tc397_selftest**:
 
 - 12路CANFD: CAN0-CAN1、CAN2-CAN3、CAN4-CAN5、CAN6-CAN7、CAN8-CAN9、CAN10-CAN11 **两两互联**, 终端电阻都ON
-- FlexRay: 两路 A 通道（FR0A/FR1A）相连
-- 32GB TF卡格式化成 FAT32 后插入
+- FlexRay: 原版 Rev A 为两路 A 通道（FR0A/FR1A）相连；新版 Rev B 四片收发器全贴，A-A / B-B 相连均可测试（`tc397_selftest` 固定自测 A 通道，A+B 见 `tc397_flexray` / `tools/flexray_revb_test.py`）
+- TF 卡格式化成 FAT32 后插入（原版 32GB / 新版 64GB 均已实测；自测临时文件 `STEST.TMP` 会自动删除）
 - 下面的拨码开关 1~8 和 11 默认拨到ON的位置，让 9 10 12 默认OFF  
 - 双网卡:
   - 192.168.0.100, Slave, 1000BASE-T1 经 千兆车载以太网转换盒(1000M Master) 连到 PC 192.168.0.1
@@ -1287,7 +1321,7 @@ letter:/$ bench
 Return: 0, 0x00000000
 
 
-# 自测工程中的 iperf 可能只到 350Mbits/s.
+# 自测工程中的 iperf: Debug 构建约 343Mbits/s, Release 构建约 424Mbits/s; 1000BASE-T1 的更高吞吐可用 tc397_lwip_iperf Release(约 574~575Mbits/s 实测).
 letter:/$ ifconfig
 netif 0: t11 IP 192.168.1.100 NM 255.255.255.0 GW 192.168.1.1
   HWaddr 02:00:00:10:BA:5E MTU 1500 flags 0x1F
@@ -1297,6 +1331,16 @@ netif 1: en0 IP 192.168.0.100 NM 255.255.255.0 GW 192.168.0.1
   link UP
 Return: 0, 0x00000000
 ```
+
+### 2026-12-16 新增：Release 预编译固件与新版 Rev B 实测
+
+* 预编译固件 **[tc397/hex/tc397_selftest.hex](hex/tc397_selftest.hex)**（GCC13 Release，`text 386416 / data 290376 / bss 244844`，SHA256 `384bd5b84a58b04505a57529b8b88be724af69ab320dee90a8c02f0b6d2065a6`），同一份 hex 同时支持原版 Rev A 与新版 Rev B。
+* 第二块新版 Rev B 板烧录该 Release 固件：`selftest all` **9 PASS / 0 FAIL / 1 SKIP**（CORE、UART0、ADC、CAN×12、FlexRay A、TLF35584、SD、LAN8651 10BASE-T1S、YT8011AN 1000BASE-T1 全 PASS），`bench`：UART 33678 µs、CAN 6902 frame/s、FlexRay 200 frame/s、SD 2MB 写/读正常。
+* Rev B Release 网络实测（Ubuntu 26.04 + iperf 2.2.1）：
+  - 1000BASE-T1（`enp6s0` 192.168.0.1 ↔ 板 192.168.0.100，1000M 转换盒 Master）：`-w 16K` / 默认 / `-w 64K` 均 **424 Mbps**；60 s 稳定 **424 Mbps**，并发 ping 60/60 0% loss，host/板端错误计数 0。
+  - 10BASE-T1S（`enx001ec0d1c337` 192.168.1.1，PLCA coordinator id=0 ↔ 板 192.168.1.100 follower id=1）：`-w 32K -M 1024` **8.68 Mbps**、`-w 64K`/默认 **9.05 Mbps**；60 s 稳定 **8.68 Mbps**，并发 ping 60/60 0% loss（满载 avg 13.9 ms / 空闲 0.7 ms）。
+  - 注意：在 Ubuntu 主机上测 10BASE-T1S 前需 `sudo nmcli device set enx001ec0d1c337 managed no`，否则 NetworkManager 会在 enx 上启动 DHCP，超时后清掉静态 `192.168.1.1`，看起来像 T1S 链路掉线；`tools/revb_eth_test.py` 已自动处理。
+* 自测的 SD 初始化已改为幂等（`disk_initialize_sdmmc()` 在已初始化时复用现有卡），`selftest sd` / `selftest all` 可在同一上电周期内重复运行，不会再出现第二次 `disk_initialize=0x05` / `f_mount=3` 的误报。
 
 ## 结语
 
@@ -1311,6 +1355,3 @@ Return: 0, 0x00000000
 `嵌入式_自动驾驶_机器人` Q交流群: 1040239879
 
 欢迎交流, 进群可备注 tc397
-
-
-

@@ -47,7 +47,7 @@ const AdcAnInfo g_AdcAnTable[48] = {
     {20,  GCH(2, 4), AdcKind_Direct,  "3V3"       },  /* extra 3V3 rail, direct */
     {21,  GCH(2, 5), AdcKind_Direct,  "1V25"      },  /* MCU core voltage, direct */
     {22,  GCH(2, 6), AdcKind_Direct,  "0V9"       },  /* YT8011AN 0.9V, direct */
-    {23,  GCH(2, 7), AdcKind_HwVer,   "HW_VERSION"},  /* VUC 10K+2K div (rev B, HW2.0), vuc=pin*6 */
+    {23,  GCH(2, 7), AdcKind_HwVer,   "HW_VERSION"},  /* VUC div auto: rev A 10K+1K *11 / rev B 10K+2K *6 */
     {24,  SKIP,                     "P40-GPIO"  },
     {25,  SKIP,                     "P40-GPIO"  },
     {26,  SKIP,                     "P40-GPIO"  },

@@ -48,6 +48,21 @@ void core0_main(void)
     IfxCpu_emitEvent(&cpuSyncEvent);
     IfxCpu_waitEvent(&cpuSyncEvent, 1);
 
+    /* FlexRay default channel mode by board revision (SCU_CHIPID, UCODE masked):
+     * rev A original (0xAF019793) has only the 2 channel-A transceivers populated,
+     * rev B (0x8F019793) has all 4 (channel A+B).  `fr mode` can still override. */
+    {
+        uint32 chipKey = SCU_CHIPID.U & ~(0x7Fu << 17);
+        if (chipKey == 0xAF019793u)
+        {
+            frd_set_channel_mode(FRD_CH_MODE_A);
+        }
+        else if (chipKey == 0x8F019793u)
+        {
+            frd_set_channel_mode(FRD_CH_MODE_AB);
+        }
+    }
+
     /* STM 1ms tick */
     IfxStm_CompareConfig stmCompareConfig;
     IfxStm_initCompareConfig(&stmCompareConfig);

@@ -1032,7 +1032,7 @@ Board   : rev B (SAL-TC397XXP-256F300S BD)
 | 换算 | `vuc = pin * 11` | `vuc = pin * 6` |
 | 本次实测 AN23 | — | pin=0.552V raw=452 -> **vuc~3.311V**（AN16 VUC=3.308V） |
 
-* 改动：`App/adc.h` 的 `Adc_HwVer_ToVuc()` 由 `*11.0f` 改为 `*6.0f`；`App/adc.c` AN23
+* 改动：`App/adc.h` 新增 `App/board.h` 自动识别 rev A/B，`Adc_HwVer_ToVuc()` 按 `SCU_CHIPID` 自动选 `*11`（rev A）/`*6`（rev B）；`App/adc.c` AN23
   行注释、`Shell/shell_adc.c` 文件头与 `adc` 末尾图例改为
   `HW_VERSION vuc~=pin*6 (rev B 10K+2K)`；`tc397_adc` 三处同步（两工程 `App/adc.*`、
   `Shell/shell_adc.c` 逐字节一致）。旧固件按 `*11` 在 rev B 输出 `vuc~6.056V` 是错的。
@@ -1162,9 +1162,42 @@ flock /tmp/tc397_bench.lock bash -lc '
   未复现固定条件，不排除卡内部 GC/写超时或 64GB 卡本身问题；建议后续换卡对比/长稳测试。
 * **SD 写性能**：64GB 卡 32KB 缓冲持续写 7.0~8.6 MB/s、单 32KB 4.4~5.0 MB/s，低于旧 32GB
   卡；读 16.2 MB/s；属卡特性，固件无进一步优化项（ADMA 分块/缓冲/时钟均已验证）。
-* **ADC 兼容性**：`Adc_HwVer_ToVuc()` 固定 `*6`；若把本固件直接跑在 rev A 板，AN23 的
-  `vuc~` 需 ×11（`selftest` ADC 内部已按 ChipID 自动选，但 `adc` 命令显示仍按 ×6）。
+* **ADC 兼容性（2026-12-16 已修复）**：`Adc_HwVer_ToVuc()` 及 `adc` 图例已改为按 ChipID
+  自动选择 ×11（rev A `0xAF239793`）/ ×6（rev B `0x8F239793`），`tc397_adc` 工程同步；
+  同一份固件可在两版板上直接使用，rev A 物理复测需接旧板确认（代码路径与 selftest 自动判定一致）。
 * **阶段未验证**：TASKING/ADS 构建未在本轮跑（环境只有 Linux GCC 13.4.1）；改动为
   工具链无关的 C 代码。`selftest` 的单 32KB 写速度波动大（1.8~5.2 MB/s），若用于产线
   判定不应设硬性 write KB/s 阈值（当前只判 verify OK）。
 * 其它外设的 rev B 适配（HSS/LIN/FlexRay/Ethernet）由各自任务负责，不在本节范围。
+
+---
+
+## 16. 2026-12-16 第二轮：Release 预编译固件、SD 重复初始化修复、第二块 rev B 板实测
+
+### 16.1 双向兼容与源码改动
+
+* **ADC 统一自动识别**：`tc397_selftest` 与 `tc397_adc` 均新增/同步 `App/board.h`，`Adc_HwVer_ToVuc()` 按 ChipID 自动 ×11/×6，`adc` 图例动态显示；rev A / rev B 共用同一份固件。
+* **SD 初始化幂等（修复重复运行 `selftest all` 失败）**：
+  - 现象：同一上电周期先跑 `selftest sd` 再跑 `selftest all`（或 `selftest all` 连续跑两次）时，第二次报 `disk_initialize=0x05 STA_NOINIT` 或 `f_mount=3 (no FAT volume / card wedged)`；单次 `selftest sd` 正常。
+  - 根因：`disk_initialize_sdmmc()` 非幂等——FatFs `find_volume()`/`f_mount(force=1)` 会对已初始化的 SDMMC0 再次调用 `disk_initialize()`，`IfxSdmmc_Sd_initModule()` 重入失败并清掉 `g_Sdmmc_Inited`；`t_sd`/`sd init` 也无条件调用 `disk_initialize()`。
+  - 修复：`Libraries/FatFS/mmc_sdmmc.c` 的 `disk_initialize_sdmmc()` 在 `g_Sdmmc_Inited` 时先用 `disk_status_sdmmc()` 检查，卡仍应答则直接返回状态；若 CMD13 失败则用 `Sdmmc_ReInitCard()` 重新识别而不重初始化主机控制器；`App/selftest.c::t_sd()` 先 `disk_status(0)`，仅未初始化时调用 `disk_initialize()`；`Shell/shell_sd.c::sd_cmd_init()` 同样复用已初始化卡并打印 `already initialised (reuse, disk_initialize skipped)`。
+  - 验证：同一上电周期 `selftest sd` → `selftest sd` → `selftest all` → `selftest all` → `sd init` 全 PASS（`temp/revb2_release_selftest_fixed3.log`）；第二块 rev B 板 2 次 `selftest all` 均 9 PASS / 0 FAIL / 1 SKIP。
+* **`tc397_flexray` 默认通道按板版本**：rev A 默认 A-only、rev B 默认 A+B（`Cpu0_Main.c` 按 ChipID），`fr mode` 可覆盖；`tc397_hss` 按 rev B 引脚（rev A 需飞线/不支持 HSS1）。
+* **主机 T1S 测试脚本**：`tools/revb_eth_test.py` 在配置 `enx001ec0d1c337` 前执行 `nmcli device set ... managed no`，避免 Ubuntu NetworkManager 启动 DHCP 超时后清掉静态 `192.168.1.1`（表现像 T1S 链路掉线）。
+
+### 16.2 Release 预编译固件与第二块 rev B 板实测
+
+* 构建：`cd tc397_selftest && ./build.sh build --build-type Release --build-dir build/gcc-rel`（clean 构建）：`text 386416 / data 290376 / bss 244844`；产物 `build/gcc-rel/tc397_selftest.hex` 已复制到 **`tc397/hex/tc397_selftest.hex`**（1,861,744 字节（LF 换行），SHA256 `384bd5b84a58b04505a57529b8b88be724af69ab320dee90a8c02f0b6d2065a6`），同一 hex 支持 Rev A/Rev B，随仓库推送到 GitHub。
+* 新板（另一块 rev B，ChipID `0x8F239793`，旧固件为 2026-09-23 Debug/旧 hex）烧录上述 Release：
+  - `selftest all`：**9 PASS / 0 FAIL / 1 SKIP**（连续多次，SD 修复后 PASS）；`adc 23` 显示 `pin=0.549~0.552V vuc~3.296~3.311V`（×6）。
+  - `bench`：UART 33678 µs（+1.0% vs 理论）、CAN 6902 frame/s、FlexRay 200 frame/s；SD 32KB 写 4.4~5.0 MB/s / 读 16.2~18.3 MB/s；`sd` 容量 60906 MiB、cluster 32KB。
+  - 1000BASE-T1（`selftest` Release）：iperf2 `-w16K`/默认/`-w64K` 均 **424 Mbps**；60 s 稳定 **424 Mbps**（并发 ping 60/60 0% loss，host/板端错误 0）。
+  - 10BASE-T1S（`selftest` Release，PLCA：适配器 id=0 coordinator / 板 id=1 follower）：`-w32K -M1024` **8.68 Mbps**、`-w64K`/默认 **9.05 Mbps**；60 s 稳定 **8.68 Mbps**，并发 ping 60/60 0% loss；`SPI timeouts=2 recovered=2`（两次超时已自动恢复，无丢包/断链）。
+  - 日志：`temp/revb2_release_selftest_fixed3.log`、`revb2_release_final_build.log`、`revb_eth_20261216_171235_revb2_release.log`（1000T1）、`revb_eth_20261216_172131_revb2_t1s.log`（T1S）。
+
+### 16.3 注意/未决
+
+* 第二块 rev B 板首次 T1S 失败是主机 NetworkManager 导致（DHCP 超时清 IP），不是板子/固件；脚本已处理。
+* 新板 T1S 偶发 `SPI timeouts=2` 自动恢复，第一块板为 0；建议后续长稳观察。
+* 1000T1 Release selftest 424 Mbps 高于 Debug 343 Mbps，但低于 `tc397_lwip_iperf` Release 的 574~575 Mbps（不同 lwIP 配置/单流实现），均非 PHY 线速上限。
+* rev A 原版板本次未接，硬件兼容性依据代码路径（ChipID 自动 ×11/×6、FlexRay A-only 默认）和 2026-09-15~22 旧板实测；如接原版板请复测 `selftest all` 与 `adc`。

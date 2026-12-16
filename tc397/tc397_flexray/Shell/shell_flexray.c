@@ -387,7 +387,7 @@ static int cmd_flexray(int argc, char *argv[])
 
     if (argc < 2) {
         shellPrint(sh, "Usage: flexray <mode|init|status|send|recv|test|regs|pins|txact|txview>\r\n");
-        shellPrint(sh, "  fr mode [ab|a|b]      - show/select channel mode (default ab=A+B)\r\n");
+        shellPrint(sh, "  fr mode [ab|a|b]      - show/select channel mode (default auto: A-only on rev A, A+B on rev B)\r\n");
         shellPrint(sh, "  fr init [ab|a|b]      - bring up FR0+FR1 on selected channel(s)\r\n");
         shellPrint(sh, "  fr status             - POC/regs + A/B counters of both nodes\r\n");
         shellPrint(sh, "  fr send <0|1> [hex]   - TX one frame (default seq pattern)\r\n");

@@ -57,7 +57,7 @@ AN 通道分属 5 个 EVADC 分组（每组内结果寄存器号 = 通道号，�
 | AN20 | 3V3 | 额外的 3V3 电源 |
 | AN21 | 1V25 | MCU Core 电压 |
 | AN22 | 0V9 | YT8011AN 的 0.9V |
-| AN23 | HW_VERSION | VUC 经 10K+2K 分压（rev B 硬件 2.0；旧 rev A 为 10K+1K），固件另打印 `vuc ~= pin×6` |
+| AN23 | HW_VERSION | VUC 分压：rev B 为 10K+2K（`vuc=pin×6`），旧 rev A 为 10K+1K（`vuc=pin×11`）；固件读 ChipID 自动切换 |
 | AN35 | T1S_INH | LAN8651 10BASE-T1S 芯片的 INH |
 
 ### 1.4 预留通道
@@ -333,11 +333,13 @@ AN35 T1S_INH   pin=3.243V raw=2657 (G8CH3)
 （SAK-TC397XX-256F300S BD，0xAF239793）在 ADC 上的改动只有 AN23（HW_VERSION）分压：
 R36 由 1K 改为 2K，即 R35 10K 接 VUC、R36 2K 到 GND，`AN23 = VUC × 2/12 = VUC/6`。
 
-* `App/adc.h`：`Adc_HwVer_ToVuc()` 由 `pin × 11.0f` 改为 `pin × 6.0f`；
-  `App/adc.c` 的 AN23 行注释、`Shell/shell_adc.c` 的文件头注释与 `adc` 末尾图例同步改为
-  `HW_VERSION vuc~=pin*6 (rev B 10K+2K)`。
-* 旧 rev A 板（10K+1K）应使用 ×11；新固件在 rev A 上 AN23 的 `vuc~` 会偏小，
-  `tc397_selftest` 的 ADC 自检会按板版本自动选 ×6 / ×11（本工程仅按 rev B 修正）。
+* **原版 Rev A 和新版 Rev B 都支持**：新增 `App/board.h`（与 `tc397_selftest` 相同，按
+  SCU_CHIPID 屏蔽 UCODE 后识别 `0xAF239793` rev A / `0x8F239793` rev B）；
+  `App/adc.h` 的 `Adc_HwVer_ToVuc()` 通过 `Adc_HwVer_Ratio()` **自动选择 ×11（rev A）/ ×6（rev B）**；
+  `App/adc.c` 的 AN23 注释、`Shell/shell_adc.c` 文件头注释与 `adc` 末尾图例也按 ChipID 动态打印
+  `HW_VERSION vuc~=pin*11 (rev A 10K+1K)` 或 `pin*6 (rev B 10K+2K)`。未知 ChipID 默认按 ×6。
+* 旧版固定 ×6 会让 rev A 的 AN23 `vuc~` 偏小；固定 ×11 会让 rev B 偏大（旧固件在 rev B 输出
+  `vuc~6.056V` 是错的）。两版均无需改代码/重新编译。
 * 实测（rev B，GCC13.4.1 Debug）：AN23 pin=0.552V raw=452 -> vuc~3.311V，
   与 AN16 VUC=3.308V 吻合（旧 ×11 会输出 vuc~6.056V，明显错误）。
   其余电源轨：AN20 3V3=3.286V、AN21 1V25=1.250V、AN22 0V9=0.906V；

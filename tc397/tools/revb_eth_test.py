@@ -372,6 +372,12 @@ def find_usb_path():
 # ---------------------------------------------------------------- T1S setup
 def setup_t1s(log, enx, plca_tmr='0x20', burst_tmr='0x80'):
     log('[T1S] configure adapter %s (runtime IP + PLCA coordinator id=0 cnt=8)' % enx)
+    # NetworkManager is active on this host: when the USB T1S adapter is brought
+    # up it starts DHCP on enx, and when DHCP fails (~45 s) it flushes the static
+    # 192.168.1.1 address, which looks exactly like a T1S link failure (iperf
+    # collapses and board->host ping fails).  Make the adapter unmanaged first
+    # (runtime only, not persistent).
+    sh('sudo -n nmcli device set %s managed no 2>/dev/null || true' % enx, log=log, timeout=15)
     sh('sudo -n ip link set %s up' % enx, log=log, timeout=15)
     rc, out = sh('ip -4 addr show dev %s' % enx, quiet=True, timeout=15)
     if '192.168.1.1/24' not in out:

@@ -305,8 +305,7 @@ static Selftest_Result t_adc(Shell *sh, char *detail, int n, boolean deep)
     }
 
     /* AN23 HW_VERSION: cross-check the scaled VUC against the direct AN16 VUC.
-     * rev B board: R35 10K + R36 2K -> vuc = pin * 6 (Adc_HwVer_ToVuc).
-     * rev A old board: R35 10K + R36 1K -> vuc = pin * 11.
+     * Adc_HwVer_ToVuc() auto-selects by ChipID: rev B 10K+2K -> *6, rev A 10K+1K -> *11.
      * Only checked when the board revision is known, so an unidentified TC397
      * variant cannot produce a false rail failure. */
     {
@@ -318,7 +317,7 @@ static Selftest_Result t_adc(Shell *sh, char *detail, int n, boolean deep)
             (Adc_ReadAn(16, &raw16, &vucDirect) != 0))
         {
             hwChecked = TRUE;
-            hwVuc = (rev == Board_Rev_A) ? (pin23 * 11.0f) : Adc_HwVer_ToVuc(pin23);
+            hwVuc = Adc_HwVer_ToVuc(pin23);
             if (((hwVuc - vucDirect) > 0.40f) || ((vucDirect - hwVuc) > 0.40f))
             {
                 railsBad++;
@@ -634,7 +633,14 @@ static Selftest_Result t_sd(Shell *sh, char *detail, int n, boolean deep)
     boolean mounted = FALSE, writeOk = FALSE;
     uint32  mb = 0, rKBs = 0, wKBs = 0;
 
-    ds = disk_initialize(0);
+    /* Reuse an already-initialised SDMMC0: disk_initialize() runs the full
+     * IfxSdmmc_Sd_initModule() sequence and fails (0x05) if called again on
+     * the same boot (e.g. `selftest sd` followed by `selftest all`). */
+    ds = disk_status(0);
+    if (ds & STA_NOINIT)
+    {
+        ds = disk_initialize(0);
+    }
     if (ds & STA_NOINIT)
     {
         snprintf(detail, n, "disk_initialize=0x%02X STA_NOINIT (card missing/not responding)",

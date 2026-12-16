@@ -9,6 +9,10 @@
 > 而 U31 的 HSS2（333Ω）/HSS3（250Ω）与理论吻合较好（0.86~1.04x）。
 > 详见 §5.4；当前 Iout 数值只作量级参考，不能当作高精度标定结论。**
 
+> **原版 Rev A 兼容性**：本工程按 rev B 引脚（U30=HSS0/HSS1，U31=HSS2/HSS3）编写。原版 Rev A
+> 的 HSS0 控制脚在 P40.x 为 input-only 不可直接驱动（2026-11-27 飞线到 P34.3/P34.4/P33.14/P33.15 后
+> HSS0 可用），HSS1 仍在 P40.4~7 不可驱动；原版 Rev A 需飞线/仅 HSS0 可用，不保证本工程测试通过。
+
 本工程由 `tc397_adc` 拷贝而来（基线 commit `b63bea7`），在 **EVADC AN0~AN47
 监测 + `adc`/`adcdbg` 命令** 之外提供 **两片稳先微 WSTD6020AN（U30/U31）四路高边开关的
 `hss` Shell 命令**。其余（UART0 921600、P13.0 LED、心跳、`mcu/temp/sysinfo`）与 adc 基线一致。

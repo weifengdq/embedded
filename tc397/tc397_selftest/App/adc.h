@@ -2,6 +2,7 @@
 #define __ADC_H
 
 #include "Ifx_Types.h"
+#include "board.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,13 +58,24 @@ static inline float Adc_Div50_3_ToExt(float vPin)
     return vPin * (50.0f / 3.0f);
 }
 
-/* VUC equivalent for HW_VERSION.
- * rev B board: R35 10K to VUC + R36 2K to GND -> pin = VUC * 2/12 = VUC/6,
+/* VUC equivalent for HW_VERSION (auto by board revision).
+ * rev B board (SAL-TC397XXP): R35 10K to VUC + R36 2K to GND -> pin = VUC * 2/12,
  * so VUC = pin * 6 (measured AN23=0.551V -> 3.31V, matches AN16 VUC 3.308V).
- * The old rev A board used R36=1K (10K+1K) -> VUC = pin * 11. */
+ * rev A old board (SAK-TC397XX): R36=1K (10K+1K) -> VUC = pin * 11.
+ * Board revision is read from SCU_CHIPID (board.h); unknown defaults to rev B. */
+static inline float Adc_HwVer_Ratio(void)
+{
+    return (Board_Detect(SCU_CHIPID.U) == Board_Rev_A) ? 11.0f : 6.0f;
+}
+
+static inline const char *Adc_HwVer_Desc(void)
+{
+    return (Board_Detect(SCU_CHIPID.U) == Board_Rev_A) ? "rev A 10K+1K *11" : "rev B 10K+2K *6";
+}
+
 static inline float Adc_HwVer_ToVuc(float vPin)
 {
-    return vPin * 6.0f;
+    return vPin * Adc_HwVer_Ratio();
 }
 
 #ifdef __cplusplus

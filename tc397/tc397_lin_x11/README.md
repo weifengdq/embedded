@@ -5,6 +5,11 @@
 LED **P13.0（低电平点亮）**。LIN 通道两两成对组成 LIN 总线（见 §1），
 任意一侧可配成 master，另一侧为 slave，做双向收发测试。
 
+> **原版 Rev A / 新版 Rev B 支持说明**：同一份代码/固件支持两版（默认 master=3/7/11，与三组拨码一致，
+> 可用 `linrole` 覆盖）。原版 Rev A 需先修复 TLIN1024 的 GND1/GND2 飞线，原生仅部分通道可用（§10）；
+> 新版 Rev B 三片 TLIN1024 的 GND1/GND2 已全部接地，**11 路全部通过**（§11，945 checks / 0 fail）；
+> 注意 Rev B 的 LIN VBATL 由 LIN0 连接器引脚 `12V_LIN0` 经 D74 提供，使用 LIN 时该引脚需供 12V。
+
 * 驱动：iLLD `IfxAsclin_Lin`（`Asclin/Lin/IfxAsclin_Lin.[hc]`），**纯轮询、无新增中断**
   （`Configurations/ConfigurationIsr.h` 未动）；iLLD 阻塞式 API 不适用于单核多节点
   脚本测试，`App/lin12.c` 在 `IfxAsclin_*` 标志操作上自研了 tick 超时保护的事务引擎

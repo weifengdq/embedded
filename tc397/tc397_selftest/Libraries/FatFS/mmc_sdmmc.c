@@ -691,6 +691,27 @@ DSTATUS disk_initialize_sdmmc(BYTE pdrv)
         return STA_NOINIT;
     }
 
+    /* Idempotent re-init: FatFs find_volume()/f_mount(force=1) and a repeated
+     * `sd init` call disk_initialize() even when the host is already up.
+     * Re-running IfxSdmmc_Sd_initModule() on an initialized SDMMC0 fails and
+     * used to clear g_Sdmmc_Inited, breaking the next f_mount with
+     * FR_NOT_READY.  Reuse the live card when it still answers CMD13; if CMD13
+     * fails (busy/wedged) try a card re-identify without re-initialising the
+     * host controller. */
+    if (g_Sdmmc_Inited)
+    {
+        DSTATUS st = disk_status_sdmmc(pdrv);
+        if (!(st & STA_NOINIT))
+        {
+            return st;
+        }
+        if (Sdmmc_ReInitCard() == 0)
+        {
+            return (DSTATUS)(disk_status_sdmmc(pdrv) & (DSTATUS)~STA_NOINIT);
+        }
+        return (DSTATUS)STA_NOINIT;
+    }
+
     if (sdmmc_init_module_once() != IfxSdmmc_Status_success)
     {
         g_Sdmmc_Inited = FALSE;

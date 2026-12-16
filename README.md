@@ -5,9 +5,19 @@ weifengdq's embedded
 
 QQ 群(`嵌入式_机器人_自动驾驶交流群`): 1040239879, 所有板子资料在群公告网盘链接中免费下载, 欢迎进群潜水, 无需发言或购买板子.
 
-TC397 (YT8011AN_1000BASET1 + 12xCANFD + 10BASET1S + FlexRay + SD + TLF35584):
+TC397 (YT8011AN_1000BASET1 + 12xCANFD + 10BASET1S + FlexRay + SD + TLF35584)，原版 Rev A 与新版 Rev B 均支持，详见 [tc397](tc397/README.md):
+
+原版 Rev A (4 层板, FlexRay 仅 A 通道, ChipID `0xAF239793`):
 
 ![PixPin_2026-09-23_10-37-41](README.assets/PixPin_2026-09-23_10-37-41.jpg)
+
+新版 Rev B (6 层板, FlexRay A+B, LIN×11, HSS×4, ChipID `0x8F239793`):
+
+![TC397 Rev B 正面](tc397/README.assets/PixPin_2026-12-16_16-27-11.jpg)
+
+![TC397 Rev B 背面](tc397/README.assets/PixPin_2026-12-16_16-25-47.jpg)
+
+原版/新版差异、原理图（[Rev A](tc397/tc397_1_ref_sch.pdf) / [Rev B](tc397/tc397_rev_b_refsch.pdf)）与预编译自测固件 [tc397/hex/tc397_selftest.hex](tc397/hex/tc397_selftest.hex) 见 [tc397/README.md](tc397/README.md)。
 
 TC387 (RTL8211FI 千兆以太网 + 12xCANFD):
 
@@ -82,7 +92,6 @@ SlcanX (HPM5321 4路CANFD分析仪, 开放原理图方便自行开发) 标准版
 GS_USB_X (N32H765, 8路CANFD分析仪, 开放原理图和HEX固件方便自行开发), 详见 [weifengdq/gs_usb_x](https://github.com/weifengdq/gs_usb_x:
 
 ![image-20260401132717336](README.assets/image-20260401132717336.png)
-
 
 
 
