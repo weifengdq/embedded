@@ -58,6 +58,18 @@ LIN1 之前落单（对端 LIN0 与 UART0 冲突）；LIN11 不再是唯一的 m
 > 本板对线均无 commander（全 responder 上拉），测试通过，但隐性上升沿偏缓；
 > 正式 LIN 一致性测试前应按规范补上。
 
+> **2026-11-23 当前测试接线**：只保留 **LIN10 ↔ LIN11** 两两相连，
+> LIN10 DIP = **Master**、LIN11 = **Slave**，19200；其它 LIN 暂不接。
+> 固件 `lin12_init_all()` 默认 bus C 的 master 仍是 **LIN11**（与 DIP 相反），
+> 上电后请先 `linrole 10 M` + `linrole 11 S`，或使用会显式设角色的
+> `linsend 10 11 …` / `linreq 10 11 …`。验证结果见 §10。
+
+> **2026-12-16（rev B 全 11 路接线，最新）**：新板 rev B（ChipID `0x8F239793`）
+> 的三片 TLIN1024 的 GND1/GND2 均已接地；当前接线恢复 3 条总线：
+> A=LIN1/2/3（DIP Master=LIN3）、B=LIN4/5/6/7（DIP Master=LIN7）、
+> C=LIN8/9/10/11（DIP Master=LIN11）；固件默认 master 3/7/11 与 DIP 一致。
+> 全 11 路验证结果见 §11。
+
 ---
 
 ## 2 目录结构
@@ -118,6 +130,7 @@ LIN 11ch init done: 19200 master=LIN11 slaves=LIN1..10 (LIN0 placeholder)
 linsend <txch> <id> [hex] [classic]  成对发送：txch自动升master，对端校验header+response
   e.g. linsend 11 0x12 A0A1A2A3A4A5A6A7
 linreq <mch> <sch> <id> [len] [hex]  从机应答：mch发header（master），sch发response
+  （sch 1..11；2026-11-23 起允许 11，便于测 10 master/11 responder）
   e.g. linreq 11 10 0x20 8 1122334455667788
 linpair [rounds] [len]               5对线双向循环（默认1轮8B）
 linslv [rounds] [len]                每对由后者向前者应答（一轮5次）
@@ -235,6 +248,12 @@ GPIO 采样绕过 ASCLIN（`linact` 自证采样有效），故与从机配置/�
 
 ## 7 已知问题与处理（重点，含根因分析过程）
 
+> **2026-11-23 更新**：TLIN1024A-Q1 的 **GND2（pin 14）** 飞线接地后，
+> **LIN10/LIN11 已实测收发正常**（见 §10），此前 §7.4 的 “ASCLIN10 TX 不发射”
+> 和 §7.5 的 “LIN10 RX 失真” 对 LIN10 不再成立——根因就是这颗 quad 收发器
+> 通道 3/4 的地未接。**LIN8/LIN9 仍受 GND1（pin 19）未接地影响，尚未复测**；
+> LIN4/LIN5 对应的芯片 2 是否也漏接 GND2 需硬件确认。
+
 ### 7.1 iLLD 默认 13-bit break 在本板处于检测门限边上（已修复，根因）
 
 现象：最初全员 header 超时、从机零错误标志。`linforen` 取证：`FLAGS=0x60`
@@ -333,7 +352,210 @@ LIN1 单节点验证通过（`linbb 1` RHE+PID、`lindomf 1` TXD 显性跟随本
 
 ---
 
-## 10 许可
+## 10 2026-11-23 LIN10/LIN11 收发验证（GND2 飞线修复后，PASS）
+
+> 背景：此前 `linpair`/`linsend` 发现 ASCLIN4/5/10 TX 不发射、LIN3/4/5 RX 失真。
+> 用户定位到 **TLIN1024A-Q1 的 GND 引脚漏接地**，并已把芯片 3（LIN8~11）的
+> **pin 14 GND2** 飞线接地。本轮只验证 **LIN10 与 LIN11**（两两相连，DIP：LIN10=Master、
+> LIN11=Slave，19200），其它 LIN 不测。
+
+### 10.1 硬件事实（datasheet 对照）
+
+TLIN1024A-Q1（RGY 24pin）：
+
+| 引脚 | 名称 | 作用 |
+| --- | --- | --- |
+| 14 | **GND2** | **通道 3/4 的地** → 本板即 LIN10/LIN11 |
+| 19 | **GND1** | **通道 1/2 的地** → 本板即 LIN8/LIN9 |
+
+用户只飞线了 pin 14，因此 **LIN10/LIN11 的 GND 已补上**；pin 19 仍未接地，
+**LIN8/LIN9 可能仍不可用**（本轮未测）。pin 13/18/23/24 为 NC。
+
+### 10.2 软件改动
+
+* `Shell/shell_lin.c`：`linreq` 的 responder 参数范围由 **1..10 放宽到 1..11**。
+  原限制导致无法测试“LIN10 发 header、LIN11 作 responder”的方向；底层
+  `lin_xact_s2m()` 本来就支持 1..11。已重新编译并烧录（`Build Nov 23 2026 14:03:59`）。
+* 新增 PC 侧脚本 `tc397/tools/lin1011_test.py`：自动跑总线连续性、四方向、
+  长度 1..8、classic 0x3C/0x3D、随机压力、ID 扫描，并解析 `linstat` 错误计数。
+
+### 10.3 测试结果（全部 PASS）
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 总线连续性 | `lindomf 10` / `lindomf 11` | 两者 `rxMask=0xC00`（bit10+bit11），**LIN10/LIN11 同总线** |
+| 主机→从机 10→11 | `linsend 10 11 0x12 1122334455667788` | **PASS** |
+| 主机→从机 11→10 | `linsend 11 10 0x12 1122334455667788` | **PASS** |
+| 从机→主机 10←11 | `linreq 10 11 0x20 8 1122334455667788` | **PASS** |
+| 从机→主机 11←10 | `linreq 11 10 0x20 8 1122334455667788` | **PASS** |
+| 长度 1..8 | 四方向 × 8 种长度 | **32/32 PASS** |
+| classic 诊断帧 | `linsend/linreq … 0x3C/0x3D` | **PASS** |
+| 压力（100 轮） | `lin1011_test.py --rounds 100` | **440 checks / 0 fail**；LIN10/11 计数各 218，错误全 0 |
+| 干净复测（50 轮） | `lin1011_test.py --rounds 50` | **240 checks / 0 fail**；计数 118/118/118/118，错误全 0 |
+| ID 全扫 0x00..0x3F | 四方向 × 64 ID = 256 条命令 | **256/256 PASS**（注：含此前 sleep 测试留下的 1 次预期 timeout，清扫前已复测） |
+| 波特率 | `linbaud 4800/9600/19200` + 四方向 | **全部 PASS** |
+| 休眠/唤醒 | `linslp 2 0` → 发送应失败；`linwake` → 恢复 | sleep 阶段预期 FAIL，wake 后 **PASS** |
+
+最终干净状态（`temp/lin1011_final_state.log`）：
+
+```
+ 10(M) | 118/118/118/118 | 0/0 | 0/0/0/0 | id=0x17 len=2 ok
+ 11(S) | 118/118/118/118 | 0/0 | 0/0/0/0 | id=0x17 len=2 ok
+linsend 10 11 0x12 1122334455667788  -> PASS
+linreq  10 11 0x20 8 1122334455667788 -> PASS
+```
+
+**结论：LIN10 与 LIN11 的发送、接收均正常；GND2 飞线修复有效。**
+此前“ASCLIN10 TX 不发射”的现象在 LIN10 上已消失（LIN10 可正常发 header/response），
+LIN11 的收发也正常。
+
+### 10.4 重要注意事项
+
+1. **角色是软件配置**：TLIN1024 没有 master/slave 引脚；`DIP` 只影响主节点的
+   1k 上拉/端接，ASCLIN 的 MS 位由固件设置。`lin12_init_all()` 当前默认
+   **bus C master = LIN11**（`masters=3/7/11`），与用户 DIP 的 **LIN10=Master**
+   相反。测试命令（`linsend 10 11`、`linreq 10 11`）会自动把 10 设为 master、11 设为 slave；
+   若希望**上电即匹配 DIP**，需执行：
+   ```
+   linrole 10 M
+   linrole 11 S
+   ```
+   或把 `App/lin12.c::lin12_init_all()` 中 bus C 的默认 master 从 LIN11 改为 LIN10
+   （同时建议把 `Shell/shell_lin.c` 的 `linBusMasters[2]` 改为 10）。
+2. **调试串口异常记录**：本轮最初烧录 LIN 固件后，串口**收不到任何输出**，但
+   `ttyACM0` 发出的命令确实到达板子（用 DAP 读 `g_lin[10].txHdr` 证实），
+   MCU 侧 ASCLIN0 已初始化且 `TC=1`（发送完成）。重新烧录/复位后串口恢复；
+   疑似 CH343 的 RX 飞线/接触问题。若再现，先检查 **CH343 RX ← 板 P14.0** 这根线，
+   不要误判为固件死机。
+3. **其它 LIN 未测**：pin 19 GND1 未接地，LIN8/LIN9 仍可能异常；LIN4/5 的
+   GND2 是否补、LIN3 的 RX 失真是否同源，需要硬件侧继续确认。
+4. 测试日志（不进 git）：`tc397/temp/lin1011_test_*.log`、
+   `tc397/temp/lin1011_final_state.log`。
+
+---
+
+## 11 2026-12-16 TC397 rev B 全 11 路 LIN 验证（GND 修复后，PASS）
+
+> 背景：rev A 板 TLIN1024 的 GND 漏接导致多路 LIN 异常（§7/§10）。rev B 新板
+> （ChipID `0x8F239793`，与 rev A `0xAF239793` 区分）原理图已把三片 TLIN1024 的
+> GND1/GND2 全部接 GND，11 路 LIN 12V 已供电；本轮在 rev B 上重新编译/烧录
+> `tc397_lin_x11`，对 LIN1~11 全部通道做连续性 + 双向 + 全长度 + 校验 + ID 扫描 +
+> 随机压力验证。
+
+### 11.1 硬件核对（rev B 原理图 `refs/rev_b_sch.txt`）
+
+* **收发器数量/分组**：rev B 原理图中 `TLIN1024ARGYRQ1` 共 **3 片**（U16/U17/U18，
+  每片 4 通道），不是 4 片；每片 4 路分配与 §1 一致：
+  U16 = LIN0~3、U17 = LIN4~7、U18 = LIN8~11（LIN0 与 UART0 复用，仍为 placeholder）。
+* **GND 修复**：U16/U17/U18 的 `GND1`（pin 19，通道 1/2）与 `GND2`（pin 14，通道 3/4）
+  在 rev B 原理图中均接到 GND；rev A 的“漏接”注释已消失（见 `work/schdiff_raw.txt`）。
+* **当前接线（2026-12-16）**：LIN1-2-3 一组、LIN4-5-6-7 一组、LIN8-9-10-11 一组，
+  三组互不串线；DIP 把 LIN3/LIN7/LIN11 拨为 Master，其余 Slave。
+* **软件默认配置核对**（无需改代码）：
+  - `App/lin12.c::lin12_init_all()` 默认 master = LIN3/LIN7/LIN11；
+    `lin_xcvr_init()` 把 3 组 SLP_N（P02.8、P00.11、P00.10）置高（Normal）。
+  - `Shell/shell_lin.c::linBusMasters[] = {3,7,11}`，总线表 A(1-3)/B(4-7)/C(8-11)
+    与 rev B 接线一致。
+  - 11 路 TX/RX 引脚映射（P15.4/15.5 … P21.0/21.1）逐路核对 `lin12.c::linPins[]`
+    与 rev B 原理图一致（同 §1 表）。
+  - 保留 2026-11-23 未提交改动：`linreq` 的 `sch` 允许 1..11。本轮未回滚、未改动
+    `App/lin12.c`/`Shell/shell_lin.c` 内容，仅新增测试脚本并更新本 README。
+* 编译：`Build : Dec 16 2026 15:10:08`（GCC Debug，`text 117992 data 1840 bss 77624`）。
+
+### 11.2 测试命令
+
+```bash
+# 1) 编译（build/ 目录历史上由 root 拥有，故用 sudo -n；不触碰板子）
+cd /home/z/temp/embedded/tc397/tc397_lin_x11
+export PATH=/opt/tricore-gcc/bin:$PATH
+sudo -n ./build.sh build 2>&1 | tee ../temp/revb_lin_build.log
+
+# 2) 全程持 bench 锁：脚本内部先 ./build.sh download 烧录并抓启动日志，再跑全部测试
+flock /tmp/tc397_bench.lock \
+  python3 /home/z/temp/embedded/tc397/tools/lin_revb_test.py --flash --rounds 20 \
+  2>&1 | tee /home/z/temp/embedded/tc397/temp/revb_lin_full2_stdout.log
+# 等价于本地：python scripts/rb.py lock 'cd .../tools && python3 lin_revb_test.py --flash --rounds 20'
+```
+
+* 脚本：`tc397/tools/lin_revb_test.py`（`Board` 串口封装参考 `lin1011_test.py`/`bench_console.py`；
+  烧录时串口保持打开以捕获上电启动日志；`--smoke` 可跑快速子集，`--rounds N` 调压力轮数，
+  `--no-flash`/`--skip-baud`/`--skip-idscan` 可选）。
+* 日志（不进 git）：`temp/revb_lin_test_20261216_151622.log`（完整过程）、
+  `temp/revb_lin_boot_20261216_151622.log`（启动日志）、
+  `temp/revb_lin_full2_stdout.log`、`temp/revb_lin_build.log`；
+  首次 smoke：`temp/revb_lin_test_20261216_150645.log`（仅用于验证脚本，后被修复重跑取代）。
+
+### 11.3 结果（`revb_lin_test_20261216_151622.log`，**945 checks / 0 failures**）
+
+| 项目 | 命令/方式 | 结果 |
+| --- | --- | --- |
+| 烧录+启动 | `./build.sh download`（脚本内持锁） | Flash All Pass；`ChipID: 0x8F239793 CHREV=0x13`；`LIN 11ch init done: 19200 masters=3(A:1-3) 7(B:4-7) 11(C:8-11)` |
+| `mcu`/`version` | `mcu` / `version` | ChipID `0x8F239793`；Build `Dec 16 2026 15:10:08` |
+| 初始 `linstat` | 上电后未发任何帧 | `baud=19200`，EN `1/1/1`，角色 `3/7/11=M` 其余 `S`，全部计数/错误为 0 |
+| 总线连续性 | `lindomf 1..11`（逐路） | 1-3 组全员 `rxMask=0x00E`；4-7 组全员 `0x0F0`；8-11 组全员 `0xF00`；`txSelfLow=1`；**无跨组串扰** |
+| 主→从（8B，增强） | 8 对 × `linsend <m> <s> 0x10..` + 从机 `lindump` | **8/8 PASS**（ID/8B 数据/方向均校验） |
+| 从→主（8B，增强） | 8 对 × `linreq <m> <s> 0x20.. 8 ...` + 主机 `lindump` | **8/8 PASS** |
+| 数据长度 1..8 | 8 对 × 8 长度 × 双向 = 128 | **128/128 PASS** |
+| 经典校验 0x3C/0x3D | 8 对 × (`linsend 0x3C` + `linreq 0x3D`) + 3 对 `linsend … 0x2A … 1` | **19/19 PASS**（含显式 classic 标志） |
+| ID 扫描 | `0x00..0x3B` 全 60 个 ID × 3 条总线代表对（3↔1、7↔4、11↔8）× 双向 = 360；其余 5 对抽 7 个边界 ID = 35 | **395/395 PASS** |
+| 波特率抽查 | `linbaud 4800`、`9600`、`19200` 各 + 3 对代表双向 4B | 每档 6/6 PASS；`linstat` 波特率/默认角色/零计数均正确（24/24） |
+| 随机压力 | 20 轮 × 8 对 × 双向 = 320（随机 ID 0x00..0x3B、长度 1..8、数据） | **320/320 PASS** |
+| 最终状态 | `linstat` + `lindump all` + 恢复角色 | 11 路错误计数全 0；错误列 `0/0 | 0/0/0/0`；最后帧均 `ok`；`linrole` 恢复 3/7/11=M 后计数保持不变 |
+
+各阶段 `linstat` 错误计数检查（均在日志中 `RESULT: PASS`）：
+上电初始 → `lindomf` 后 → baseline 8 对后 → 每个 `linbaud` 后 → 长度/经典/ID 扫描后
+→ 随机压力后（恢复角色前后各一次）全部为 0；未出现 timeout/frame/parity/checksum 错误。
+
+**最终 `linstat`（`linrole` 恢复默认角色后，19200；日志尾部原样）：**
+
+```
+baud=19200 bps EN: g0(P02.8)=1 g1(P00.11)=1 g2(P00.10)=1 (1=normal)
+ 1(S) | 0/90/181/91 | 0/0 | 0/0/0/0 | id=0x0B len=7 ok
+ 2(S) | 0/33/65/32 | 0/0 | 0/0/0/0 | id=0x1B len=5 ok
+ 3(M) | 246/123/0/123 | 0/0 | 0/0/0/0 | id=0x0B len=7 ok
+ 4(S) | 0/90/181/91 | 0/0 | 0/0/0/0 | id=0x0A len=7 ok
+ 5(S) | 0/32/65/33 | 0/0 | 0/0/0/0 | id=0x07 len=2 ok
+ 6(S) | 0/33/65/32 | 0/0 | 0/0/0/0 | id=0x21 len=1 ok
+ 7(M) | 311/156/0/155 | 0/0 | 0/0/0/0 | id=0x07 len=2 ok
+ 8(S) | 0/90/181/91 | 0/0 | 0/0/0/0 | id=0x0A len=8 ok
+ 9(S) | 0/32/65/33 | 0/0 | 0/0/0/0 | id=0x0B len=4 ok
+10(S) | 0/33/65/32 | 0/0 | 0/0/0/0 | id=0x28 len=6 ok
+11(M) | 311/156/0/155 | 0/0 | 0/0/0/0 | id=0x0B len=4 ok
+```
+
+> 计数说明：`linbaud 19200` 会 `memset` 计数并从默认角色重配，故最终计数只统计其后的
+> 868 笔事务（19200 抽查 6 + 长度 128 + 经典 19 + ID 扫描 395 + 压力 320 = 868；
+> 主机 txH 合计 246+311+311=868，与从机 rxH 合计一致）。此前 4800/9600 与 baseline
+> 的事务已由各自的 `linstat` 检查确认零错误，随后才被 `linbaud` 清零。
+
+**按芯片分组汇总（与原理图 U16/U17/U18 对应）：**
+
+| 芯片 | 通道 | 连续性 rxMask | 涉及检查数 | 失败 |
+| --- | --- | --- | --- | --- |
+| U16 | LIN0~3（测 LIN1-3） | 0x00E | 254 | 0 |
+| U17 | LIN4~7 | 0x0F0 | 321 | 0 |
+| U18 | LIN8~11 | 0xF00 | 321 | 0 |
+
+### 11.4 结论与未覆盖项
+
+* **结论**：rev B 板 11 路 LIN（LIN1~11）全部通过：三组总线连续性正确、无跨组串扰；
+  3 个 DIP master（3/7/11）到各自全部 slave 的主→从、从→主双向收发、1..8 字节长度、
+  增强/经典校验、0x00..0x3B ID 扫描、4800/9600/19200 波特率及 20 轮随机压力均 PASS，
+  全流程 `linstat` 错误计数为 0。rev A 上出现的 LIN3/4/5 RX 失真、ASCLIN4/5/10 TX
+  不发射等问题在 rev B 上均未复现（rev B 三片 TLIN1024 的 GND1/GND2 已按原理图接地）。
+* **未覆盖/限制**：
+  - 未测 LIN0（与调试 UART0 复用，固件始终 placeholder，不建议作为 LIN 使用）。
+  - 未做 sleep/wake（`linslp`/`linwake`）和错误注入（`linerr`），以避免污染最终统计；
+    这两项在 rev A 历史章节（§6/§10）有记录，非本轮 rev B 结论。
+  - 未做外部分析仪（`linana`）、示波器物理层/边沿/上升沿一致性或 LIN 规范一致性测试；
+    本轮结论仅覆盖 MCU↔TLIN1024↔板级总线的逻辑收发。
+  - `linbaud` 仅抽查 4800/9600/19200；2400/10417 未在 rev B 上复测。
+  - 原理图核对与任务背景中“4 片 TLIN1024”不一致：`refs/rev_b_sch.txt` 实际为 3 片
+    （U16/U17/U18），三片 GND1/GND2 均已接 GND；如另有第 4 片请提供页码/位号复核。
+
+---
+
+## 12 许可
 
 * iLLD/Libraries：Infineon Boost Software License 1.0
 * Letter-Shell：MIT

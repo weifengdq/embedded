@@ -5,7 +5,8 @@
  *
  * Pin voltage: raw * 5.0 / 4096 (VREF = VDDM = 5V from TLF35584 VREF).
  * 47K+3K divider channels also show external voltage = pin * 50/3.
- * HW_VERSION (VUC 10K+1K) also shows VUC equivalent = pin * 11.
+ * HW_VERSION (VUC divider on rev B: R35 10K + R36 2K) shows VUC equivalent
+ * = pin * 6.  The old rev A board used R35 10K + R36 1K -> pin * 11.
  */
 #include "shell.h"
 #include "adc.h"
@@ -72,7 +73,7 @@ static int cmd_adc(int argc, char *argv[])
     {
         Adc_PrintOne(shell, an);
     }
-    shellPrint(shell, "VREF=5.0V(12bit); ext=pin*50/3 (47K+3K); HW_VERSION vuc~=pin*11\r\n");
+    shellPrint(shell, "VREF=5.0V(12bit); ext=pin*50/3 (47K+3K); HW_VERSION vuc~=pin*6 (rev B 10K+2K)\r\n");
     return 0;
 }
 

@@ -574,7 +574,249 @@ GCC（ADS tricore-gcc11 11.3.1）与 TASKING v6.3r1 均 **0 error**。
 
 ---
 
-## 11 许可
+
+## 11 2026-11-19 PHY Link Down 专项（客户问题复现 / 定位）
+
+> 背景：客户反馈两块板在压力测试下偶发 1000BASE-T1 Link Down（BMSR 0x0009→0x000D），
+> 已试散热、RGMII TX/RX delay，均无效；并提供了 CSD（0x9090）"SHORT" 结果。
+> 本轮在 `tc397_lwip_iperf` 上做板端复现、寄存器取证、CSD 行为验证，并对照
+> YT8011AN 参考设计审查 MDI/电源。
+
+### 11.1 测试环境
+
+* 板：TC397XX 292pin + YT8011AN（PHYAD=1，1000M **Slave**），固件 `tc397_lwip_iperf`
+  Release（2026-09-21 构建，串口 shell 可用）。
+* 链路：板 1GT1 ↔ 千兆车载以太网转换盒（1000M **Master**）↔ PC `enp6s0`（192.168.0.1/24）。
+* 串口 `/dev/ttyACM0` 921600；PC 侧 iperf2，`-w 256K`，稳定 522~525 Mbps。
+* ⚠️ 本轮 **DAP 下载失败**（见 §11.7），新加的 `lmon` 固件未能烧录；
+  下面的板端证据全部通过**原固件 shell** 读取，结论不受影响。
+
+### 11.2 关键结论（先看这里）
+
+1. **纯 iperf、不跑 CSD：多次 0 次掉链**。2026-11-19 重新上电后做了
+   **1 小时（30min + 30min 两轮）** `link_watch_fast`（20ms 轮询 MII 0x13）：
+   **0 event**，`0x9086=1` 始终不变，SQI=7，MSE=0x202，温度 60.5~61.0 °C，
+   iperf 稳定 524~525 Mbps；PC 侧 `carrier_changes=4`、`rx_crc_errors=20941` 也全程不变。
+   此前 15min + 30min 两轮同样 0 次（SQI 7 / 58.8~60.6°C / 522~525Mbps）。
+   **新 `lmon` 固件（5ms 轮询）连续 1h 也是 0 event**：`polls=734731`、`linkloss=1(+0)`、
+   SQI 7、MSE 0x202、55.2~57.1°C、`RX_CRC=0/RX_OVF=0`、`ethstat rx_err=0`；
+   iperf 153GB/3600s = 366Mbps（单流长跑；比 525 低，不影响 0 掉链结论）。
+2. **每执行一次 CSD（0x9090=0x8000），必然掉链一次**：
+   `0x9086` +1，`MII 0x13` 出现 bit11 `link_fail`（0x4800/0x4C00），
+   BMSR 变成 **0x0009（Link Down）**，约 10ms 后恢复 0x000D。
+   连续 5 次 CSD → 计数 6→11，5 次全中；而 CSD 结果每次都是 **0x0000（normal）**。
+3. 因此：**CSD 本身就会打断 1000BASE-T1 链路**（它用探测序列替代正常 MDI 信号）。
+   客户日志里 BMSR `0009/0009 → 000D` 与我们的 CSD 掉链签名**完全一致**。
+   如果客户的诊断代码在 link up/有流量时周期性触发 CSD，**它自己就是掉链源**；
+   即使只在掉链后触发，若没有冷却/只跑一次，也会形成
+   **“掉一次 → 跑 CSD → CSD 又掉一次 → 再跑 CSD …”的自激循环**（客户“13 次 CSD”很符合）。
+4. CSD 后链路会“余震”几分钟：12:10 跑完 CSD 后计数 1→3；12:15 启动长稳压测
+   （计划 4h，本轮约 1min 内就抓到两次），12:16:30（3→4）、12:20:33（4→5）各掉一次，
+   之后恢复稳定；`ytinit` 后 15 分钟纯 iperf 又 0 次。说明 CSD 的大信号会把
+   **MDI 前端或对端转换盒**激励到不稳定，需要时间/重新训练才恢复（不能单独归咎于板子）。
+5. 掉链瞬间/之后读到的 PHY 状态是 **normal**，不是 UV/OT/Sleep：
+   `EXT 0x3009 = 0x0228`（Normal，INH high），`SQI=7`，`MSE=0x0202`，温度 ~60°C。
+   `MMD3 0x0902 = 0x0500`：bit6 `latched_block_lock=0` → **PCS 曾失锁**；
+   `MMD1 0x0901 = 0x0D00`：bit0 `link_up_pma_ll=0` → **PMA 曾掉链**；
+   `EXT 0x9081 = 0x000A` → 约 10ms 重链。
+   ➜ 这是 **MDI 侧 block-lock/PMA 瞬断**，不是 PHY 复位、不是 0.9V/3.3V UV、
+   不是过温，也不是软件/协议栈问题。
+6. **RGMII delay、散热、lwIP 参数都不可能修这个现象**：BMSR bit2 是 MDI（T1）链路状态，
+   与 RGMII 时序无关；PHY 温度只有 60°C，状态寄存器也不是 OT。
+7. **软件只能“发现 + 记录 + 超时重 init”，不能阻止 MDI 瞬断**。若客户板在**不跑 CSD**
+   的情况下仍能复现，则问题在板级 MDI/电源/线缆/对端，需按 §11.5 的排除顺序定位。
+
+### 11.3 CSD 的正确用法与客户结果解读
+
+客户结果：`raw2000`（bit13=SHORT，位置字段 0）、`st5`；此前 13 次 CSD 有 OPEN 也有 SHORT，
+位置 0/1 不固定。**这不能证明线束固定短路**：
+
+* CSD 运行时会用探测序列替代正常 MDI 信号，**链路必掉**；带 link partner、带流量时结果不可信。
+* 应用说明 V2.2 §8.1.3 要求先写一整套阈值再触发，不能只写 `0x9090=0x8000`：
+  `0x3008=0x0141` → `0x9091=0x0001` → `0x9092=0x2546` → `0x9094=0x4a4a`
+  → `0x909c=0x0018` → `0x9090=0x8000`，然后轮询 `0x9090[15]` 清零。
+* 位置字段是 `value/2` 米（±1m）；**0 表示近端**（连接器/对端/板内），
+  不等于“线束在 0m 短路”。
+* 建议：仅在 **link down 且对端断电/断开**时做 CSD；正常工作时**不要**周期性跑 CSD。
+  我们板在“线缆+转换盒接着、带 iperf”条件下 5 次 CSD 全部返回 `0x0000`，
+  说明该条件下 CSD 结果没有诊断价值。
+* 若现场必须自动诊断，至少加冷却/单次锁：
+  ```c
+  if (link_down && down_ms > 5000 && !csd_done) {
+      csd_done = 1;            /* 每次掉链只跑一次，绝不循环 */
+      run_csd_once();          /* 完整阈值序列 + 轮询 0x9090[15] */
+  }
+  if (link_up) csd_done = 0;   /* 或者干脆现场禁用 CSD */
+  ```
+
+### 11.4 板端监测工具（新增）
+
+固件（已编译；2026-11-19 15:33 换新 DAP 后**已烧录**）：
+
+* `Libraries/Ethernet/Phy_Yt8011an/IfxGeth_Phy_Yt8011an_mon.{c,h}`
+  * 5ms 轮询 BMSR（锁存位，能抓到极短掉链），掉链/恢复时快照：
+    MII 0x13/0x17、EXT 0x3009/0x3008、0x9086/0x9081、0x3070~0x3074、CSD 0x9090、
+    MMD3 0x902（PCS）、MMD1 0x901（PMA）、MMD3 0x901（LPI）、GETH MAC PHYIF、DTS 温度。
+  * 64 条事件环形缓冲，UART 实时打印；可选“掉链 >2s 自动 PHY re-init”。
+  * shell：`lmon [stat|on|off|dump|clear|recover on|off]`。
+* `Cpu0_Main.c`：`PhyMon_init()` + 主循环 `PhyMon_poll()`。
+
+**实测事件样例（2026-11-19 16:45，单次 CSD 触发，lmon dump）**：
+
+```
+[LMON] t=... DOWN dur=0ms bmsr_ll=0009 bmsr=0009 spec=8000 istat=4C00 dbg17=00E0
+       llcnt=2 ltt=106 mse=000 sqi=0 csd=0000 pcs902=0000/0000 pma901=0D02/0D02
+       mac=00000000 rxgb=27939 crc=0 ovf=0 temp=55.2C
+[LMON] t=... UP   dur=10ms bmsr_ll=000D bmsr=000D spec=8400 istat=0400 dbg17=00E0
+       llcnt=2 ltt=10 mse=202 sqi=7 csd=0000 pcs902=0540/0540 pma901=0D01/0D01
+       mac=000D0000 rxgb=27939 crc=0 ovf=0 temp=55.4C
+```
+
+`lmon stat`：`down=1 up_ev=1 last_down=10ms total_down=10ms linkloss=2(+1)`。
+`dbg17` 的 over-temp 位为 0；`pcs902=0000`/`pma901=0D02` 是 PCS/PMA 同时失锁，
+10ms 后恢复，和客户 BMSR 0009→000D 完全同构。
+
+PC 侧脚本（`tc397/tools/`）：
+
+* `link_stress.py`：后台跑 iperf2，轮询 `link`/`0x9086`/`0x3009`/SQI/MSE/温度，
+  掉链/计数变化时自动 dump 全套寄存器；日志在 `tc397_lwip_iperf/stress_logs/`。
+* `link_watch_fast.py`：**20ms** 轮询 `MII 0x13`（link_fail/link_success），
+  是抓“短掉链”的关键；每 5s 记一次摘要。推荐在客户故障板上跑这个。
+* `long_stress.py`（2026-11-20 新增）：**小时/天级**长稳压测。独占串口持续读
+  `[LMON]` 事件（不丢固件 5ms 监测输出），每 5 分钟发一组只读命令
+  （`lmon stat`/`link`/`0x9086`/`0x3009`/SQI/MSE/`temp`/`geth`/`ethstat`），
+  后台连续跑 60s iperf2 并自动重启，每分钟 ping + 读 PC `carrier_changes`/`rx_crc_errors`，
+  写 `.log`（逐行时间戳）、`.raw`（原始串口）和 `.json`（1 分钟刷新的状态快照）。
+* `stress_report.py`（2026-11-20 新增）：汇总 `long_stress_*.log`：
+  事件数/每次事件快照、PHY link-loss 计数变化、iperf 吞吐 min/avg/max、ping 丢包、
+  PC 计数变化、SQI/MSE/温度范围，最后给 PASS/FAIL 判定。长跑结束后先看这个。
+
+### 11.5 硬件审查（对照 YT8011AN Reference Design V1.4）
+
+参考：`/home/z/hpm5e31/ref/YT8011AN_reference_design_V1.4_20250425_去水印.pdf`；
+本板：`tc397/tc397_1_ref_sch.pdf` 第 10 页（U28），400dpi 放大核对。
+
+| 项目 | 参考设计 | 本板 | 判断 |
+| --- | --- | --- | --- |
+| MDI 顺序 | PHY→ESD→**CMC→100nF AC 电容**→端接→连接器 | PHY→U29 ESD→**L12 CMC→C227/C228 100nF**→端接→连接器 | **与参考一致（已核对高清图）**，不是问题 |
+| 连接器 TVS | V1/V2 贴装、靠近连接器 | MOV3/MOV4 **NC** | **明确偏差**：ESD/浪涌鲁棒性低于参考；可能造成瞬断/损伤，但本轮未证实是掉链源 |
+| AC 电容 | 100nF **50V X7R，≤10%** | C227/C228 100nF（耐压/精度未标注） | 需核对 BOM；若为低压/低精度，建议按参考替换 |
+| 端接 | **1K 0.5% 0.4W** + 4.7nF/50V | R244/R245 1K（精度/功率未标注）+ C229 4.7nF | 需核对 BOM |
+| VDD_REG 磁珠 | DCR **<0.1Ω** | BLM18KG221SN1D（DCR 需核实，典型 >0.1Ω） | IR drop，需实测 |
+| INH | 1M 下拉 | 二极管 OR 到 WAK，无 1M 下拉 | 当前不用 sleep，次要 |
+| 0.9V | 内部 SWR，22µF 靠 VDD_REG，纹波<30mV | 22µF+22µF+100nF，FB4→AVDDL | UV 余量仅 80mV，需实测纹波 |
+| 3.3V | 纹波<50mV，UV 3.03V | 3V3 共用，Y3V3 经 FB3 | 余量 0.26V，需实测 |
+| 25MHz 晶振 | 按 CL 计算 | X322525MOB4SI（CL=12pF）+18pF×2 | **正确**（9pF+~3pF 杂散≈12pF） |
+
+**结论（修正）**：本板 MDI 的 **CMC/AC 电容顺序与参考设计一致**（之前从 PDF 文本流误判为
+“电容在 CMC 前”，已用 400dpi 原理图放大核对纠正）。**明确的板级偏差是连接器侧 TVS
+（MOV3/MOV4）未贴装**；其余是 BOM 规格/电源纹波待核对。
+目前**没有足够证据判定“必须改版”**：
+- 先排除 CSD 诊断自激（§11.2/11.3）；
+- 再换已知良好的 T1 线/转换盒；
+- 若仍复现，补 TVS、核对端接/AC 电容规格、测 0.9V/3.3V 纹波，再决定是否改版。
+
+### 11.6 复现命令
+
+```bash
+# 板端 shell（921600）
+link
+ext 0x3009          # 0x0228 = normal
+ext 0x9086          # 掉链计数（6bit）
+ext 0x9081          # 上次 link training time (ms)
+ext 0x3074          # SQI 0..7
+ext 0x3070          # MSE (bit9 valid)
+mmd 3 0x902         # PCS：bit10 link / bit8 block lock / bit7 latched BER / bit6 latched lock
+mmd 1 0x901         # PMA：bit0 link_up_pma_ll
+phyr 0x13           # link_fail(bit11)/link_success(bit10)，读清
+
+# PC 侧：15min 高速监听（推荐给客户；在 tc397_lwip_iperf/ 目录下执行）
+python3 ../tools/link_watch_fast.py --duration 900 --logdir stress_logs
+
+# PC 侧：长稳压测 + 事件快照
+python3 ../tools/link_stress.py --duration 14400 --logdir stress_logs
+
+# 复现“CSD 必掉链”：先跑 iperf，再
+ext 0x9090 0x8000   # 然后立刻轮询 phyr 0x13 / link，必见 link_fail + 0x9086+1
+```
+
+### 11.7 本轮未完成 / 风险
+
+1. **DAP 下载**（旧 DAP 故障，新 DAP 已恢复；保留记录）：旧 DAP 的
+   `aurix_flasher -read 0xA0000000` 全部 `Device access failed`，
+   `-log on` 显示 `device_id[0..3] = 00000000`，随后 `Failed to reset the device,
+   ERROR: No device connected`。已试：重启 TAS、USB authorize 复位、解绑 ftdi_sio、
+   1/2/4/8MHz、`-start off`、root 运行，均无效。
+   **2026-11-19 13:53 复测**：重新上电/插拔旧 DAP 后仍 `no device JMZV3Y`、
+   `device_id[0..3]=00000000`；TAS 能看到 DAP 但看不到目标。
+   **2026-11-19 15:33 更换新 DAP 后恢复**：`lsusb` 变为 `DAS JDS for TriCore`，
+   `-id list` → `Target 0: TC39x T9THPX`，`-read 0xA0000000=0xa7004091`；
+   `./build.sh download ...` Loading/Erase/Program/Verify 全 Pass，
+   **最新 `lmon` 固件已烧录**。旧 DAP 目标侧确认损坏/排线问题。
+   注：本项目 newlib `printf` 走工具链 virtio stub，monitor 已改为 `mon_printf()`
+   直写 ASCLIN0；`lmon stat/dump` 已验证正常。
+2. **对端未交叉验证**：只有一只千兆转换盒/一根 T1 线。不能 100% 排除转换盒或线缆；
+   需换已知良好的 T1 线/转换盒复测。
+3. **0.9V/3.3V 纹波、UV 瞬态未实测**（无示波器）；建议在 PHY 的 VDD_REG/DVDDL/AVDDH
+   引脚处测 <30mV/<50mV 纹波，并在 iperf 负载下看负载瞬变。
+4. **硬件排除未做**（无返修条件）：MDI 顺序已核对与参考一致；待做的是补连接器 TVS、
+   核对端接（1K 0.5% 0.4W）/AC 电容（50V X7R ≤10%）BOM、测电源纹波。
+   这些是“待排除项”，不是已证实的根因。
+5. 客户日志里 13 次 CSD 的触发策略未知：**必须确认是否在 link up 时周期性触发**；
+   如果是，先改软件策略，再谈硬件。
+
+### 11.8 周末长稳压测（2026-11-20 19:02 起，48h，已完成）
+
+为了回答“无 CSD 时会不会自己掉”，在完成 1h 基线后把压测拉长到 **48 小时**
+（覆盖整个周末，2026-11-20 19:02:31 → 2026-11-22 19:02:36）：
+
+```bash
+cd /home/z/temp/embedded/tc397
+setsid nohup python3 tools/long_stress.py \
+  --duration 172800 --stat-interval 300 --iperf-time 60 \
+  --logdir /home/z/temp/embedded/tc397/tc397_lwip_iperf/stress_logs \
+  --tag 48h > /tmp/long_stress_48h.out 2>&1 < /dev/null &
+
+# 跑完后看最终报告：
+cat tc397_lwip_iperf/stress_logs/long_stress_20261120_190231_48h_RESULT.txt
+# 或汇总任意日志：
+python3 tools/stress_report.py tc397_lwip_iperf/stress_logs/long_stress_*_48h.log --events
+```
+
+* 固件保持 **纯监测**（`lmon recover off`，不自动 re-init、不跑 CSD），避免测试工具
+  自己制造掉链；iperf 为 PC→板 单向 TCP，60s 一轮自动重启。
+* 起点基线：`link UP 1000M Slave`，`0x9086=1`，`0x3009=0x0228`，SQI=7，MSE=0x202，
+  板温 52~53°C，PC `carrier_changes=4`、`rx_crc_errors=20941`（历史累计，作为基线）。
+* **最终结果（PASS）**：48h（172805s）内 `lmon` 事件 **0**、`0x9086=1(+0)`、
+  iperf **2657 轮 0 失败**（min/avg/max = 365/523.2/579 Mbps）、ping **2880 次 0 丢包**、
+  PC `carrier_changes/rx_crc_errors/rx_errors` **全程不变**、`[ALERT]` **0 条**；
+  SQI 7、MSE 202、温度 50.7~56.8°C。
+  → **本板 + 当前 T1 线/转换盒，在无 CSD 条件下 48h 未复现 Link Down**。
+* 复位后最终状态：`lmon dump 0 event(s)`、`0x9086=0x0001`、link UP 1000M Slave、
+  0x3009=0x0228、SQI=7、51.7°C。
+* 365 Mbps 双峰（约 23% 轮次）期间 `RX_CRC/RX_OVF/MISS=0`、无 link/PC 计数变化，
+  是 TCP 窗口/主机调度现象，不是掉链。
+* 详细检查点、风险、客户侧下一步见 `handover/2026-11-20_tc397_phy_link_down_48h.md`。
+
+---
+
+## 13 2026-12-16 TC397 rev B 1000BASE-T1 实测
+
+* 板：rev B（ChipID `0x8F239793`，SAL-TC397XXP-256F300S BD），YT8011AN 1000M Slave；PC `enp6s0` 192.168.0.1/24，iperf 2.2.1。
+* `tc397_selftest`（GCC Debug，FW `Dec 16 2026 14:58:59`）：
+  - host→board ping 4/4 0% loss（avg 0.278 ms）；board→host ping 4/4 0% loss。
+  - `iperf -c 192.168.0.100 -p 5001 -t 10`，`-w 16K` / 默认 / `-w 64K` 均 **343 Mbps**（板端 IPERF report 342539~342781 kbit/s）。
+  - 120 s 稳定性（默认窗口 + 并发 ping 1/s）：**343 Mbps**（每 10 s 区间 342~343），ping 120/120 0% loss，host errors/dropped/carrier/collisions 全 0，板端 `ethstat rx_err=0`，`link` 全程 UP 1000M Slave。
+* `tc397_lwip_iperf` Release（`build/gcc-rel`，含未提交 lmon 改动）：
+  - `iperf -c 192.168.0.100 -p 5001 -t 30 -w 256K` 两次：**575 / 574 Mbps**；板端 report 574993 / 574275 kbit/s。
+  - 120 s 稳定性（`-w 256K` + 并发 ping 1/s）：**574 Mbps**（区间 572~576），ping 120/120 0% loss；host/板端错误 0，`lmon` `down=0 linkloss=1(+0) SQI=7 MSE=0x202 temp 39.5~42.1C`。
+* 与 rev A 对比：同一主机 `tc397_lwip_iperf` Release 历史值 522~525 Mbps（2026-11-19，30 min 长跑）→ rev B 高约 9.5%；历史 Ubuntu GCC 基线 592 Mbps 同量级。`tc397_selftest` Debug 的 343 Mbps 是构建/工程吞吐上限，不是 rev B 硬件退化。
+* 日志：`tc397/temp/revb_eth_20261216_150050_revb*`（selftest 双网口）、`revb_eth_lwip_release_20261216_152455*`；脚本 `tools/revb_eth_test.py`、`tools/revb_eth_lwip_release.py`。
+* 未改源码；测试后已恢复 `tc397_selftest` 固件。稳定性只做 120 s/轮（按用户要求 <10 min），未做 48 h/掉链复现。
+
+---
+
+## 12 许可
 
 - iLLD/Libraries：Infineon Boost Software License 1.0
 - Letter-Shell：MIT；lwIP：BSD

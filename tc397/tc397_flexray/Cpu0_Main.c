@@ -92,7 +92,7 @@ void core0_main(void)
         Ifx_SizeT cnt4 = strlen(msg4);
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg4, &cnt4, TIME_INFINITE);
         const char *msg5 = "Type 'help' for commands, 'mcu' for chip info, 'temp' for temperature, 'led' for LED\r\n";
-        const char *msg6 = "FlexRay: FR0A(ERAY0 P02.0/02.4/02.1,slot11) FR1A(ERAY1 P14.10/14.9/14.8,slot12), try 'fr test'\r\n";
+        const char *msg6 = "FlexRay: FR0(ERAY0 A=P02.0/4/1 B=P02.2/5/3 slot11) FR1(ERAY1 A=P14.10/9/8 B=P14.5/6/7 slot12), try 'fr init' / 'fr test 10'\r\n";
         Ifx_SizeT cnt5 = strlen(msg5);
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg5, &cnt5, TIME_INFINITE);
         Ifx_SizeT cnt6 = strlen(msg6);

@@ -479,6 +479,20 @@ GCC（ADS tricore-gcc11 11.3.1）与 TASKING v6.3r1 均 **0 error**。
 
 ---
 
+## 13 2026-12-16 TC397 rev B 10BASE-T1S 实测
+
+* 板：rev B（ChipID `0x8F239793`）+ LAN8651；PC `enx001ec0d1c337`（K2L `184f:0051`，USB 路径 1-3）运行时配置 192.168.1.1/24 + PLCA coordinator id=0 ncnt=8 to=0x20 burst=0/0x80；板端 PLCA on id=1 ncnt=8。
+* 配置后 `ethtool --get-plca-cfg`：Enabled Yes / node 0 / node-cnt 8 / TO 32 / burst 0,128；`PLCA status: up`；板端 `t1stat` `pst=1`，`t1link: UP (pst=1)`。
+* host→board ping 4/4 0% loss（avg 0.863 ms）；board→host ping 4/4 0% loss。
+* iperf2 TCP 5001 短测（10 s）：`-w 32K -M 1024` **8.68 Mbps**；`-w 64K` **9.05 Mbps**；默认 **9.05 Mbps**（板端 report 8677/9051/9050 kbit/s）。
+* 120 s 稳定性（`-w 32K -M 1024` + 并发 ping 1/s）：**8.68 Mbps**（区间 8.6~8.7）；板端 130285592 B / 120132 ms = 8676 kbit/s；并发 ping 120/120 0% loss（满载 avg 14.1 ms / idle 0.86 ms）；`t1stat` `SPI timeouts=0 busy=0 recovered=0 | TX hdrb=0 fail=0`；host errors/dropped/carrier/collisions 全 0；未发生 adapter wedge。
+* 与 rev A 对比：selftest 旧值 9.05 Mbps（独立工程 8.66，Ubuntu26 GCC13 回归 7.29~8.18）→ rev B 9.05 Mbps 持平/略优，8.68 为 `-w32K` 稳定值。
+* 日志：`tc397/temp/revb_eth_20261216_150050_revb*`；脚本 `tools/revb_eth_test.py`。
+* 适配器 wedged 时：`echo 0 | sudo tee /sys/bus/usb/devices/1-3/authorized; sleep 2; echo 1 | sudo tee ...; sleep 3` 后重配 IP/PLCA；本次未触发。
+* 未改源码；测试后已恢复 `tc397_selftest` 固件。
+
+---
+
 ## 12 许可
 
 * iLLD/Libraries：Infineon Boost Software License 1.0

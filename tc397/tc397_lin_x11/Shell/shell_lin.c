@@ -63,7 +63,7 @@ static int parse_ch(const char *s, linChannel *ch)
 {
     char *end;
     long v = strtol(s, &end, 10);
-    if (*end != '\0' || v < 1 || v > 10) return -1;
+    if (*end != '\0' || v < 1 || v > 11) return -1;
     *ch = (linChannel)v;
     return 0;
 }
@@ -183,7 +183,7 @@ static int cmd_linreq(int argc, char *argv[])
     char *end;
 
     if (argc < 4) {
-        shellPrint(shell, "Usage: linreq <mch 1..11> <sch 1..10> <id 0..63> [len 1..8] [hexdata]\r\n");
+        shellPrint(shell, "Usage: linreq <mch 1..11> <sch 1..11> <id 0..63> [len 1..8] [hexdata]\r\n");
         shellPrint(shell, "  e.g. linreq 11 10 0x20 8 1122334455667788\r\n");
         shellPrint(shell, "  mch sends header (master); sch responds; mch verifies.\r\n");
         return -1;
@@ -195,7 +195,7 @@ static int cmd_linreq(int argc, char *argv[])
     }
     mch = (linChannel)v;
     if (parse_ch(argv[2], &sch) != 0) {
-        shellPrint(shell, "Bad sch '%s' (1..10)\r\n", argv[2]);
+        shellPrint(shell, "Bad sch '%s' (1..11)\r\n", argv[2]);
         return -1;
     }
     if (parse_id6(argv[3], &id6) != 0) {

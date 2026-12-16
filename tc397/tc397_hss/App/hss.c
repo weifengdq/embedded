@@ -1,21 +1,21 @@
-/* TC397 GPIO driver for 2x WINSEMI WSTD6020AN high-side switches.
+/* TC397 GPIO driver for 2x WINSEMI WSTD6020AN high-side switches (rev B).
  *
  * HISTORY
  *   2026-09-16: HSS0/HSS1 control pins were all on P40.0..P40.7. On TC397
  *     LFBGA292 those balls are INPUT-ONLY (datasheet pin type "I", buffer
  *     "S/HighZ"; no output driver), so the switches could not be driven.
- *   2026-11-27: board rework (user fly-wires). HSS0 control inputs moved to
- *     real GPOs: IN0=P34.3, DEN=P34.4, DSEL=P33.14, IN1=P33.15. HSS1 is
- *     still on P40.4..7 and remains monitor-only.
- *
- * HSS0 pins are configured push-pull, all low after init (OUT off, IS Hi-Z,
- * DSEL=ch0). HSS1 pins stay no-pull inputs so the hss shell command honestly
- * reports the board net levels (unchanged behaviour for that device).
- * Set APIs always write the OMR latch: for HSS0 that drives the ball, for
- * HSS1 it is harmless (pin stays an input; only the latch/IN readback moves).
+ *   2026-11-27 (rev A fly-wire): HSS0 control inputs moved to real GPOs:
+ *     IN0=P34.3, DEN=P34.4, DSEL=P33.14, IN1=P33.15.  HSS1 stayed on
+ *     P40.4..7 and remained monitor-only.
+ *   2026-12-16 (rev B): U30 keeps the rev A pins; U31 (now outputs HSS2/
+ *     HSS3) is wired to real GPOs as well: IN0=P33.2, DEN=P33.3,
+ *     DSEL=P32.4, IN1=P23.0.  All eight control pins are push-pull outputs,
+ *     preloaded low during Hss_Init() so the HSS nets never see a high
+ *     glitch while the output drivers are enabled.
  */
 #include "hss.h"
 #include "IfxPort.h"
+#include "IfxStm.h"
 
 typedef struct
 {
@@ -24,21 +24,28 @@ typedef struct
     uint8  outputCapable;
 } Hss_HwPin;
 
-/* HSS0 = fly-wired GPOs (2026-11-27), HSS1 = original input-only P40 pins. */
+/* U30 (dev 0) = HSS0/HSS1, U31 (dev 1) = HSS2/HSS3; all pins are GPOs. */
 static const Hss_HwPin s_InPin[2][2] =
 {
-    { {&MODULE_P34,  3, 1}, {&MODULE_P33, 15, 1} },
-    { {&MODULE_P40,  4, 0}, {&MODULE_P40,  7, 0} },
+    { {&MODULE_P34,  3, 1}, {&MODULE_P33, 15, 1} },   /* U30: HSS0_IN0 / HSS0_IN1 */
+    { {&MODULE_P33,  2, 1}, {&MODULE_P23,  0, 1} },   /* U31: HSS1_IN0 / HSS1_IN1 */
 };
 static const Hss_HwPin s_DenPin[2] =
 {
-    {&MODULE_P34,  4, 1},
-    {&MODULE_P40,  5, 0},
+    {&MODULE_P34,  4, 1},   /* U30: HSS0_DEN  */
+    {&MODULE_P33,  3, 1},   /* U31: HSS1_DEN  */
 };
 static const Hss_HwPin s_DselPin[2] =
 {
-    {&MODULE_P33, 14, 1},
-    {&MODULE_P40,  6, 0},
+    {&MODULE_P33, 14, 1},   /* U30: HSS0_DSEL */
+    {&MODULE_P32,  4, 1},   /* U31: HSS1_DSEL */
+};
+
+/* Load resistor to GND per output channel (rev B schematic page 11). */
+static const uint16 s_LoadOhm[2][2] =
+{
+    {1000u, 500u},   /* U30: HSS0=1K,  HSS1=500R */
+    { 333u, 250u},   /* U31: HSS2=333R, HSS3=250R */
 };
 
 /* 1ms tick from Cpu0_Main.c */
@@ -67,6 +74,14 @@ static const Hss_HwPin *Hss_PinPtr(uint8 dev, uint8 sig)
 
 static uint8 Hss_PortNo(const Ifx_P *port)
 {
+    if (port == &MODULE_P23)
+    {
+        return 23;
+    }
+    if (port == &MODULE_P32)
+    {
+        return 32;
+    }
     if (port == &MODULE_P33)
     {
         return 33;
@@ -101,9 +116,10 @@ void Hss_Init(void)
         }
     }
 
-    /* 2) HSS0: push-pull general-purpose output (3.3V CMOS), speed grade 1
-     *    (static control signals: slowest edge, least ringing/EMI).
-     *    HSS1: input-only balls, no-pull; board pulldowns define the level. */
+    /* 2) All rev B control pins: push-pull general-purpose output (3.3V
+     *    CMOS), speed grade 1 (static control signals: slowest edge, least
+     *    ringing/EMI).  No alternate function (ASCLIN/QSPI/EVADC/SENT/etc.)
+     *    is enabled; the pins are plain GPIOs. */
     for (dev = 0; dev < HSS_DEV_COUNT; ++dev)
     {
         for (sig = 0; sig < HSS_SIG_COUNT; ++sig)
@@ -137,6 +153,24 @@ int Hss_IsOutputCapable(uint8 dev)
         return 0;
     }
     return s_DenPin[dev].outputCapable ? 1 : 0;
+}
+
+uint8 Hss_OutIndex(uint8 dev, uint8 ch)
+{
+    if (!Hss_ValidDevCh(dev, ch))
+    {
+        return 0xFFu;
+    }
+    return (uint8)(dev * HSS_CH_COUNT + ch);
+}
+
+uint16 Hss_GetLoadOhm(uint8 dev, uint8 ch)
+{
+    if (!Hss_ValidDevCh(dev, ch))
+    {
+        return 0u;
+    }
+    return s_LoadOhm[dev][ch];
 }
 
 int Hss_GetPinInfo(uint8 dev, uint8 sig, Hss_PinInfo *info)
@@ -248,6 +282,26 @@ void Hss_DelayMs(uint32 ms)
     uint32 start = g_TickCount_1ms;
 
     while ((g_TickCount_1ms - start) < ms)
+    {
+    }
+}
+
+void Hss_DelayUs(uint32 us)
+{
+    uint32 start;
+    uint32 ticks;
+
+    if (us == 0u)
+    {
+        return;
+    }
+    ticks = (uint32)IfxStm_getTicksFromMicroseconds(&MODULE_STM0, us);
+    if (ticks == 0u)
+    {
+        ticks = 1u;
+    }
+    start = IfxStm_getLower(&MODULE_STM0);
+    while ((uint32)(IfxStm_getLower(&MODULE_STM0) - start) < ticks)
     {
     }
 }

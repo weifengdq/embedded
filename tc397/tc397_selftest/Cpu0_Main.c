@@ -9,7 +9,7 @@
  *   MCMCAN   12 nodes      CAN0..CAN11            pairs wired CAN0-CAN1 ... CAN10-CAN11
  *   ERAY0/1  P02.x / P14.x  FR0A + FR1A            channel A of both nodes looped
  *   QSPI2    P15.6/15.7/15.8 + nCS P14.2   TLF35584 safety SBC (MPS high = TestMode)
- *   SDMMC0   P15.1/15.3 + P20.7/8/10/11    SD card + FatFS (32GB FAT32)
+ *   SDMMC0   P15.1/15.3 + P20.7/8/10/11    SD card + FatFS (64GB FAT32, rev B; 32GB on rev A)
  *   QSPI4    P22.0/22.2/22.3 + P33.13      LAN8651 10BASE-T1S   -> lwIP netif t10
  *   GETH     RGMII P11.x + P12.x           YT8011AN 1000BASE-T1 -> lwIP netif en0
  *
@@ -51,6 +51,7 @@
 #include "IfxPms_reg.h"
 #include "IfxGeth_reg.h"
 #include "adc.h"
+#include "board.h"
 #include "can12.h"
 #include "tlf35584.h"
 #include "flexray_dual.h"
@@ -186,9 +187,11 @@ void core0_main(void)
     }
     {
         uint32_t chipId = SCU_CHIPID.U;
-        char buf[160];
-        int len = snprintf(buf, sizeof(buf), "ChipID: 0x%08lX CHREV=0x%02lX  SCU_ID: 0x%08lX RSTSTAT: 0x%08lX\r\n",
+        char buf[192];
+        int len = snprintf(buf, sizeof(buf),
+                           "ChipID: 0x%08lX CHREV=0x%02lX board: %s (%s)  SCU_ID: 0x%08lX RSTSTAT: 0x%08lX\r\n",
                            (unsigned long)chipId, (unsigned long)SCU_CHIPID.B.CHREV,
+                           Board_RevName(chipId), Board_PartName(chipId),
                            (unsigned long)SCU_ID.U, (unsigned long)SCU_RSTSTAT.U);
         Ifx_SizeT cnt = len;
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)buf, &cnt, TIME_INFINITE);

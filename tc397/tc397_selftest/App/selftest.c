@@ -38,6 +38,7 @@
 #include "Ifx_Lwip.h"
 #include "UART_Logging.h"
 #include "adc.h"
+#include "board.h"
 #include "can12.h"
 #include "flexray_dual.h"
 #include "tlf35584.h"
@@ -140,7 +141,7 @@ static const Selftest_Test s_tests[] = {
 #define ST_TEST_COUNT ((int)(sizeof(s_tests) / sizeof(s_tests[0])))
 
 static Selftest_Result s_res[ST_TEST_COUNT];
-static char           s_det[ST_TEST_COUNT][112];
+static char           s_det[ST_TEST_COUNT][160];
 
 /* ------------------------------------------------------------------ */
 /* 1. core / clock                                                     */
@@ -153,8 +154,8 @@ static Selftest_Result t_core(Shell *sh, char *detail, int n, boolean deep)
     uint32 chip = SCU_CHIPID.U;
 
     (void)sh; (void)deep;
-    snprintf(detail, n, "ChipID 0x%08lX CPU %lu MHz STM %lu MHz tick %lu ms",
-             (unsigned long)chip,
+    snprintf(detail, n, "ChipID 0x%08lX (%s) CPU %lu MHz STM %lu MHz tick %lu ms",
+             (unsigned long)chip, Board_RevName(chip),
              (unsigned long)(cpu / 1000000U), (unsigned long)(stm / 1000000U),
              (unsigned long)g_TickCount_1ms);
 
@@ -251,6 +252,9 @@ static Selftest_Result t_adc(Shell *sh, char *detail, int n, boolean deep)
     int sampled = 0, failed = 0, railsBad = 0, i, r;
     char railText[128];
     int pos = 0;
+    boolean hwChecked = FALSE;
+    float   hwVuc = 0.0f;
+    float   vucDirect = 0.0f;
 
     (void)deep;
     railText[0] = '\0';
@@ -300,11 +304,45 @@ static Selftest_Result t_adc(Shell *sh, char *detail, int n, boolean deep)
         }
     }
 
+    /* AN23 HW_VERSION: cross-check the scaled VUC against the direct AN16 VUC.
+     * rev B board: R35 10K + R36 2K -> vuc = pin * 6 (Adc_HwVer_ToVuc).
+     * rev A old board: R35 10K + R36 1K -> vuc = pin * 11.
+     * Only checked when the board revision is known, so an unidentified TC397
+     * variant cannot produce a false rail failure. */
+    {
+        Board_Rev rev = Board_Detect(SCU_CHIPID.U);
+        uint16 raw23 = 0, raw16 = 0;
+        float  pin23 = 0.0f;
+        if ((rev != Board_Rev_Unknown) &&
+            (Adc_ReadAn(23, &raw23, &pin23) != 0) &&
+            (Adc_ReadAn(16, &raw16, &vucDirect) != 0))
+        {
+            hwChecked = TRUE;
+            hwVuc = (rev == Board_Rev_A) ? (pin23 * 11.0f) : Adc_HwVer_ToVuc(pin23);
+            if (((hwVuc - vucDirect) > 0.40f) || ((vucDirect - hwVuc) > 0.40f))
+            {
+                railsBad++;
+            }
+            if (pos < (int)sizeof(railText) - 24)
+            {
+                pos += snprintf(&railText[pos], sizeof(railText) - (size_t)pos,
+                                "HW=%.2f(%.2f) ", (double)hwVuc, (double)vucDirect);
+            }
+        }
+    }
+
     if (deep)
     {
         shellPrint(sh, "\r\n  adc : %d channels sampled, %d read errors, %d rails out of range\r\n",
                    sampled, failed, railsBad);
         shellPrint(sh, "  adc : %s\r\n", railText);
+        if (hwChecked)
+        {
+            shellPrint(sh, "  adc : HW_VERSION AN23 -> VUC %.3fV vs AN16 VUC %.3fV (%s divider)\r\n",
+                       (double)hwVuc, (double)vucDirect,
+                       (Board_Detect(SCU_CHIPID.U) == Board_Rev_A)
+                           ? "rev A 10K+1K, *11" : "rev B 10K+2K, *6");
+        }
     }
 
     snprintf(detail, n, "%d/48 ch ok, %d err, %d rail bad [%s]",
@@ -567,9 +605,13 @@ static Selftest_Result t_tlf(Shell *sh, char *detail, int n, boolean deep)
 
 /* 32 KB staging buffer for the SD write/verify test.  Kept in LMU because
  * DSPR0 (240 KB) is nearly full in the combined firmware; disk_read/write
- * handle the cache maintenance for any buffer address.  The pragma is closed
- * again right after the buffer so that no const object (the shell command
- * table) accidentally inherits the default section under TriCore-GCC. */
+ * handle the cache maintenance for any buffer address.  The rev B 64GB TF
+ * card is FAT32 with cluster = 64 sectors = 32 KB (same as the old 32GB
+ * card), so this 32 KB buffer is exactly one cluster and f_write() passes it
+ * straight to disk_write() with no read-modify-write; no larger buffer is
+ * needed.  The pragma is closed again right after the buffer so that no const
+ * object (the shell command table) accidentally inherits the default section
+ * under TriCore-GCC. */
 #if defined(__TASKING__)
 #pragma section farbss "lmubss"
 #elif defined(__GNUC__)
@@ -822,8 +864,9 @@ void Selftest_Run(Shell *sh, int deep)
     shellPrint(sh, "\r\n");
     shellPrint(sh, "==================== TC397 FACTORY SELF TEST ====================\r\n");
     shellPrint(sh, " FW " __DATE__ " " __TIME__
-               "  ChipID 0x%08lX  uptime %lu ms\r\n",
-               (unsigned long)SCU_CHIPID.U, (unsigned long)g_TickCount_1ms);
+               "  ChipID 0x%08lX (%s)  uptime %lu ms\r\n",
+               (unsigned long)SCU_CHIPID.U, Board_RevName(SCU_CHIPID.U),
+               (unsigned long)g_TickCount_1ms);
     shellPrint(sh, " #  PERIPHERAL   RESULT  EVIDENCE\r\n");
     shellPrint(sh, "-----------------------------------------------------------------\r\n");
 
@@ -880,6 +923,32 @@ void Selftest_Run(Shell *sh, int deep)
     shellPrint(sh, "=================================================================\r\n");
 }
 
+void Selftest_RunOne(Shell *sh, const char *key, int deep)
+{
+    int i;
+
+    for (i = 0; i < ST_TEST_COUNT; i++)
+    {
+        if (strcmp(s_tests[i].key, key) == 0)
+        {
+            Selftest_Fn fn = st_fn_for(s_tests[i].key);
+            shellPrint(sh, "\r\n");
+            shellPrint(sh, "==================== TC397 FACTORY SELF TEST ====================\r\n");
+            shellPrint(sh, " FW " __DATE__ " " __TIME__
+                       "  ChipID 0x%08lX (%s)  uptime %lu ms\r\n",
+                       (unsigned long)SCU_CHIPID.U, Board_RevName(SCU_CHIPID.U),
+                       (unsigned long)g_TickCount_1ms);
+            shellPrint(sh, " #  PERIPHERAL   RESULT  EVIDENCE\r\n");
+            shellPrint(sh, "-----------------------------------------------------------------\r\n");
+            (void)st_run_one(sh, i, fn, deep);
+            shellPrint(sh, "=================================================================\r\n");
+            return;
+        }
+    }
+    shellPrint(sh, "unknown selftest group '%s' (core|uart|adc|can|fr|tlf|sd|t1s|geth|net|all)\r\n",
+               key);
+}
+
 void Selftest_Status(Shell *sh)
 {
     Ifx_GETH_MAC_PHYIF_CONTROL_STATUS cs;
@@ -902,8 +971,8 @@ void Selftest_Status(Shell *sh)
     poc1 = frd_node_poc(FRD_NODE1);
 
     shellPrint(sh, "\r\n===== PERIPHERAL STATUS SUMMARY (live, no test) =====\r\n");
-    shellPrint(sh, " MCU      : ChipID 0x%08lX  CPU %lu MHz  STM %lu MHz  temp %u C  uptime %lu ms\r\n",
-               (unsigned long)SCU_CHIPID.U,
+    shellPrint(sh, " MCU      : ChipID 0x%08lX (%s)  CPU %lu MHz  STM %lu MHz  temp %u C  uptime %lu ms\r\n",
+               (unsigned long)SCU_CHIPID.U, Board_RevName(SCU_CHIPID.U),
                (unsigned long)(IfxScuCcu_getCpuFrequency(IfxCpu_getCoreIndex()) / 1000000U),
                (unsigned long)(IfxStm_getFrequency(&MODULE_STM0) / 1000000U),
                (unsigned)(IfxDts_getTemperatureValue() / 100U),

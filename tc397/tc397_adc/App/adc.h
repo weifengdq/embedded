@@ -18,7 +18,8 @@ typedef enum
     AdcKind_Pin,        /* spare: print pin voltage only */
     AdcKind_Direct,     /* named direct-connect signal: print pin voltage */
     AdcKind_Div50_3,    /* 47K+3K divider: ext = pin * 50/3 */
-    AdcKind_HwVer       /* HW_VERSION: VUC 10K+1K divider: vuc = pin * 11 */
+    AdcKind_HwVer       /* HW_VERSION: VUC divider (rev B 10K+2K: vuc = pin * 6;
+                         * rev A old board 10K+1K was vuc = pin * 11) */
 } AdcKind;
 
 /* One row of the AN0..AN47 table */
@@ -56,10 +57,13 @@ static inline float Adc_Div50_3_ToExt(float vPin)
     return vPin * (50.0f / 3.0f);
 }
 
-/* VUC equivalent for HW_VERSION (10K+1K divider) */
+/* VUC equivalent for HW_VERSION.
+ * rev B board: R35 10K to VUC + R36 2K to GND -> pin = VUC * 2/12 = VUC/6,
+ * so VUC = pin * 6 (measured AN23=0.551V -> 3.31V, matches AN16 VUC 3.308V).
+ * The old rev A board used R36=1K (10K+1K) -> VUC = pin * 11. */
 static inline float Adc_HwVer_ToVuc(float vPin)
 {
-    return vPin * 11.0f;
+    return vPin * 6.0f;
 }
 
 #ifdef __cplusplus

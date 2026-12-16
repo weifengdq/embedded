@@ -34,6 +34,9 @@ typedef enum
 /** \brief Automatic factory self-test (`selftest`). */
 void Selftest_Run(Shell *sh, int deep);
 
+/** \brief Run one test group only (`selftest <key>`). */
+void Selftest_RunOne(Shell *sh, const char *key, int deep);
+
 /** \brief Show the peripheral status summary without running anything (`stat`). */
 void Selftest_Status(Shell *sh);
 

@@ -3,3 +3,6 @@ TriCore Debug (GCC)
 TriCore Debug (TASKING)
 TriCore Release (GCC)
 TriCore Release (TASKING)
+tc397_lwip_iperf/stress_logs/
+stress_logs/
+tools/__pycache__/

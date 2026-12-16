@@ -7,31 +7,40 @@
 extern "C" {
 #endif
 
-/* Board mapping (fly-wire rework, 2026-11-27).
+/* Board mapping (rev B, 2026-12-16).
  *
- * HSS0 (U30, WSTD6020AN) -- control inputs re-wired from the input-only
- * P40 balls to normal 3.3V GPIO pins (all with O0 push-pull drivers on
- * TC397 LFBGA292):
+ * Two WSTD6020AN dual-channel smart high-side switches.  All eight control
+ * inputs are now on real TC397 GPOs (push-pull output drivers; the old
+ * input-only P40.x balls are no longer used for HSS):
  *
- *   HSS0_IN0  P34.3   (SLOW pad, O0)
- *   HSS0_DEN  P34.4   (SLOW pad, O0)
- *   HSS0_DSEL P33.14  (FAST pad, O0)
- *   HSS0_IN1  P33.15  (SLOW pad, O0)
+ *   U30 (outputs HSS0/HSS1, IS -> AN14):
+ *     IN0=P34.3  DEN=P34.4  DSEL=P33.14  IN1=P33.15
+ *   U31 (outputs HSS2/HSS3, IS -> AN15):
+ *     IN0=P33.2  DEN=P33.3  DSEL=P32.4   IN1=P23.0
  *
- * HSS1 (U31) is still on the original P40 balls and those are INPUT-ONLY
- * on TC397 LFBGA292 (datasheet pin type "I", no output driver), so HSS1
- * can only be monitored, not driven (unchanged from the 2026-09-16 result):
- *
- *   HSS1_IN0  P40.4   HSS1_DEN  P40.5   HSS1_DSEL P40.6   HSS1_IN1 P40.7
+ * Pin availability verified against IfxPort_PinMap_TC39xB_LFBGA292.h and
+ * the TC397 LFBGA292 pinout: all eight balls are standard Port 23/32/33/34
+ * GPIOs with output drivers.  None of their alternate functions (ASCLIN3/5,
+ * QSPI2/4, EVADC G10, SENT, PSI5, PMS DCDCSYNC, CAN) is used by this
+ * project (UART0 uses ASCLIN0 on P14.0/P14.1).  The rev B schematic notes
+ * external pulldowns on the P33/P34 control nets to avoid floating levels
+ * during power-up.
  *
  * INx:  output switch control (high = OUT on).
  * DEN:  diagnostic enable, active high (high = IS pin active, low = IS Hi-Z).
- * DSEL: IS multiplexer address (low = ch0, high = ch1).
- * IS:   sense current output, 1K to GND on board -> Vis = Iis * 1K.
- *       AN14 = HSS0 IS, AN15 = HSS1 IS (EVADC G1CH6/G1CH7, 47K+3K net).
+ * DSEL: IS multiplexer address (low = ch0, high = ch1), valid when DEN=1.
+ * IS:   sense current output -> 4.7K series -> node with 1K to GND on board
+ *       -> Vis = Iis * 1K -> 47K+3K divider -> AN14 (U30) / AN15 (U31)
+ *       (EVADC G1CH6/G1CH7).  Firmware convention: ext = pin*50/3 = Vis.
+ *
+ * Loads to GND on rev B:
+ *   HSS0 (U30 ch0) = 1K, HSS1 (U30 ch1) = 500R,
+ *   HSS2 (U31 ch0) = 333R, HSS3 (U31 ch1) = 250R.
+ * At VBAT ~11.76V this gives ~11.7 / 23.5 / 35.3 / 47 mA.
  */
 #define HSS_DEV_COUNT   (2)
 #define HSS_CH_COUNT    (2)
+#define HSS_OUT_COUNT   (HSS_DEV_COUNT * HSS_CH_COUNT)
 
 /* Signal identifiers for Hss_GetPinInfo() */
 #define HSS_SIG_IN0     (0)
@@ -55,21 +64,20 @@ extern "C" {
 #define HSS_K1          (2500.0f)   /* Iout = 0.5A, +/-5% */
 #define HSS_K2          (2630.0f)   /* Iout = 2A/4A/7A, +/-3% */
 
-/* Pin description (port number 33/34/40 so the shell can dump registers
+/* Pin description (port number 23/32/33/34 so the shell can dump registers
  * without exposing iLLD SFR types in this header). */
 typedef struct
 {
     uint8 port;           /* 33, 34 or 40 */
     uint8 pin;            /* pin index inside the port */
-    uint8 outputCapable;  /* 1 = real GPO, 0 = P40 input-only ball */
+    uint8 outputCapable;  /* 1 = real GPO (all rev B HSS pins) */
 } Hss_PinInfo;
 
-/* Configure the control pins: HSS0 = push-pull outputs, all low (safe);
- * HSS1 = no-pull inputs (board pulldowns define the level). */
+/* Configure all eight control pins as push-pull outputs, all low (safe). */
 void Hss_Init(void);
 
-/* 1 if this device's IN/DEN/DSEL pins are true GPOs (HSS0 after rework),
- * 0 for the input-only P40 group (HSS1). */
+/* 1 if this device's IN/DEN/DSEL pins are true GPOs (both U30 and U31 on
+ * rev B); kept as a query for the shell/status output. */
 int Hss_IsOutputCapable(uint8 dev);
 
 /* Fetch one control pin description. sig = HSS_SIG_*. Returns 0 on bad args. */
@@ -89,6 +97,12 @@ int Hss_GetDsel(uint8 dev);
 
 /* Convenience: enable IS mux for one channel (DEN=1, DSEL=ch). */
 int Hss_SelectDiag(uint8 dev, uint8 ch);
+
+/* Output channel index HSS0..HSS3 = dev*2 + ch; 0xFF on bad args. */
+uint8 Hss_OutIndex(uint8 dev, uint8 ch);
+
+/* Load resistor to GND for one output channel (ohms); 0 on bad args. */
+uint16 Hss_GetLoadOhm(uint8 dev, uint8 ch);
 
 /* All outputs off + diagnostics off (safe state). */
 void Hss_AllOff(void);
@@ -116,6 +130,10 @@ static inline float Hss_PickK(float ioutEst)
 
 /* Millisecond busy-wait on the 1ms STM tick (defined in Cpu0_Main.c). */
 void Hss_DelayMs(uint32 ms);
+
+/* Microsecond busy-wait on the STM free-running counter (for ADC averaging
+ * intervals; avoids holding the load on for hundreds of ms). */
+void Hss_DelayUs(uint32 us);
 
 #ifdef __cplusplus
 }

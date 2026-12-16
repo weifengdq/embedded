@@ -9,7 +9,8 @@ FlexRay 总线（经 2 片 NCV7383 收发器），互相冷启动、同步并交
 * 工具链：tricore-gcc 13.4.1（`/opt/tricore-gcc`）+ CMake/Ninja + TAS/DAS 8.3.0 +
   `aurix_flasher`（复用 `/home/z/lz/tc387/ref/aurix_flasher_linux-master/linux/aurix_flasher`）
 * 串口：`/dev/ttyACM0`（1a86:55d3），921600-8N1；DAP MiniWiggler `058b:0043` 仅用于下载
-* 实测状态：**`fr test 10` 双向 20/20 OK，PASS**（§7）；板上为 Debug 版
+* 实测状态：**`fr test 10` 双向 20/20 OK，PASS**（§7）；板上为 Debug 版。rev B 四片 NCV7383
+  全贴片后的 A+B 双通道支持与实测见 **§14**（2026-12-16，219/219 检查 PASS）
 
 ---
 
@@ -395,6 +396,170 @@ GCC（ADS tricore-gcc11 11.3.1）与 TASKING v6.3r1 均 **0 error**。
 * 编译：Debug（`build/gcc`）与 Release（`build/gcc-rel`）均 **0 error**。
 * 上板：`fr test 5` 双节点 NORMAL_ACTIVE，双向 5 轮 **PASS（0 fails）**。
 * 本次在 Ubuntu 侧无源码改动，Windows（`build.ps1`/TASKING/ADS-GCC）不受影响。
+
+---
+
+## 14 TC397 rev B 板 A+B 通道支持与实测（2026-12-16）
+
+> 历史章节 §1–§12 为 rev A（只有 A 通道收发器 U19/U21 贴片）的 A-only 记录，原样保留。
+> 本节是 rev B 板（4 片 NCV7383 全贴片）新增的 B 通道支持、命令与实测。
+
+### 14.1 rev B 硬件确认（原理图 page 6 + iLLD PinMap + 实测）
+
+* 4 片 NCV7383 全部贴片：**U19=FR0A、U20=FR0B、U21=FR1A、U22=FR1B**；
+  2 路 A 通道相连（FR0A↔FR1A），2 路 B 通道相连（FR0B↔FR1B），终端电阻 ON，
+  供电 5 V / VIO 3V3、TrackMode/strapping 与旧版一致（BGE/STBN/SCK=3V3，CSN=GND）。
+* MCU 引脚与 iLLD PinMap（<code>_PinMap/TC39xB/IfxEray_PinMap_TC39xB_LFBGA292.c/.h</code>）：
+
+| 通道 | TXD | TXEN | RXD | iLLD 符号 / RxSel | 实测 CUST1 |
+| --- | --- | --- | --- | --- | --- |
+| FR0A (ERAY0) | P02.0 alt6 | P02.4 alt6 | P02.1 | `IfxEray0_RXDA2_P02_1_IN` / `RxSel_c` | RISA=2 |
+| FR0B (ERAY0) | P02.2 alt6 | P02.5 alt6 | P02.3 | `IfxEray0_RXDB2_P02_3_IN` / `RxSel_c` | RISB=2 |
+| FR1A (ERAY1) | P14.10 alt7 | P14.9 alt7 | P14.8 | `IfxEray1_RXDA0_P14_8_IN` / `RxSel_a` | RISA=0 |
+| FR1B (ERAY1) | P14.5 alt7 | P14.6 alt7 | P14.7 | `IfxEray1_RXDB0_P14_7_IN` / `RxSel_a` | RISB=0 |
+
+* RX 选择：`IfxEray_initRxPinWithPadLevel()` 同时写 `CUST1.RISA/RISB`（A/B 各 2 bit，
+  由 PinMap 的 `select` 决定：ERAY0=2，ERAY1=0），不是只配 IOCR。
+* IOCR 实测（A+B 模式）：`P02_IOCR0=0x00B000B0`、`P02_IOCR4=0x0000B0B0`、
+  `P14_IOCR4=0x00B8B800`、`P14_IOCR8=0x00B8B800`（输出 alt6=0xB0 / alt7=0xB8，
+  RXD 输入 PC=0x00）；`fr pins` 采样 12 根线全部为高（sticky mask P02=0x3F、P14=0x7E0）。
+
+### 14.2 驱动扩展（`Libraries/FlexRay/flexray_dual.{h,c}`）
+
+* **通道模式**（默认 A+B）：`FRD_CH_MODE_AB/A/B`，`fr mode [ab|a|b]` 选择，下次
+  `fr init`/`fr test` 生效；SUCC1.`CCHA/CCHB` 由模式决定（AB=1/1、A=1/0、B=0/1），
+  B-only 时 `SUCC1.WUCS=1`（唤醒图案走 B）。
+* **Message RAM 改为 5 buffer**（无 FIFO，`firstDynamicBuffer=5`）：
+
+| buf | 用途 | 通道过滤 | 说明 |
+| --- | --- | --- | --- |
+| 0 | TX key slot（FR0=11 / FR1=12，startup+sync，continuous） | 按模式：AB 时 CHA=1,CHB=1 | 同一帧同时在 A+B 发送（CHA/CHB 对发送 buffer 是发送通道控制） |
+| 1 | RX slot11 chA | CHA=1,CHB=0 | 收 FR0 帧的 A 通道副本 |
+| 2 | RX slot11 chB | CHA=0,CHB=1 | 收 FR0 帧的 B 通道副本 |
+| 3 | RX slot12 chA | CHA=1,CHB=0 | 收 FR1 帧的 A 通道副本 |
+| 4 | RX slot12 chB | CHA=0,CHB=1 | 收 FR1 帧的 B 通道副本 |
+
+  数据指针 0x30（TX）、0x40/0x50/0x60/0x70（RX 四个 buffer）。每路 RX 独立统计
+  `rxOkA/rxOkB、rxErrA/rxErrB、rxNullA/rxNullB`，并记录每帧的
+  `channelA(MBS.VFRA)/channelB(MBS.VFRB)/rcis(MBS.RCIS)` 与 `seq`（每 buffer 新数据序号）。
+* **实测通道标志语义**（与旧假设不同，代码/测试按实测值判定）：
+  * `MBS.VFRA=1` 表示 A 过滤 buffer 收到有效帧；`VFRB=1` 表示 B 过滤 buffer 收到有效帧，
+    另一通道位恒 0。
+  * `MBS.RCIS`：**1 = 通道 A，0 = 通道 B**（A buffer 实测 RCIS=1，B buffer 实测 RCIS=0）。
+  * `MBS.NFIS`（bit27）与 `RDHS3.NFI` 同极性：**1=数据帧，0=空帧**
+    （空 startup/sync 帧实测 NFIS=0，数据帧实测 NFIS=1）。§8.3 中"与 MBS.NFIS 相反"
+    的表述有误，代码一直只用 iLLD 的 `header.nullFrameIndicator`，不受影响。
+* **启动流程修正**：`frd_startup()` 先对所有节点发 FREEZE 等到 HALT，再做 Phase A
+  （逐节点 CONFIG→READY→WAKEUP→COLDSTART→RUN）。原因：模式切换/重复 re-init 时若
+  对端还在旧模式运行并持续发帧，第一个节点重新 CONFIG/WAKEUP 会在同一通道产生冲突，
+  实测 `TEST1.CERA/CERB` 会残留 5 个 coding error（仅 FR0、仅切换后的首个 mode）；
+  先全停后启动后本次启动期计数为 0（见 §14.4）。命令行仍兼容 `fr init`/`fr test N`。
+* **TEST1.CERA/CERB 语义**：实测为**读后清零（read-clear）**——同名寄存器连续两次读，
+  第一次 5、第二次 0（期间无任何写操作）。因此 `fr test` 在 bring-up 后先读一次记录
+  **启动期**计数并清零，跑完 10 轮后再读一次作为**测试期**计数；判定只看测试期，
+  启动期数值在日志/输出中单独打印，不掩盖数据帧错误。`fr status/regs/txact` 直接读
+  TEST1 会消费当前计数（读后变 0），这是硬件行为。
+* **TEST1 引脚回读位**：`RXA/RXB/TXA/TXB/TXENA/TXENB` 在本板实测恒读 0（即使 AOA/AOB=1、
+  总线有帧）；Bus 活动的可靠证据用 `AOA/AOB`（12 ms 轮询累计，覆盖 ≥2 个 5 ms 周期）、
+  peer 的 A/B 两路 RX 数据帧、TX buffer `MBS.FTA/FTB` 以及 GPIO `fr pins` 电平。
+
+### 14.3 命令变化（保持旧命令兼容）
+
+| 命令 | 说明 |
+| --- | --- |
+| `fr mode [ab|a|b]` | 查看/选择通道模式（默认 ab） |
+| `fr init [ab|a|b]` | 双节点阻塞 bring-up（默认用当前模式） |
+| `fr test [n] [ab|a|b]` | 自动双向回环（默认 n=5、ab）；每轮校验启用通道的 payload、slot、chA/chB/RCIS；统计测试期 CERA/CERB、rxErr、chMismatch；A-only 要求 rxOkB=0，B-only 要求 rxOkA=0 |
+| `fr status` | 每节点 POC/CCSV/SUCC1/EIR/SIR + CCHA/CCHB/RISA/RISB/CERA/CERB + 收发/A-B 分通道计数 |
+| `fr recv <0\|1> [A\|B]` | 显示最后有效帧：slot/cycle/len/**chA/chB/RCIS**/MBS/seq/data（默认 A、B 都显示） |
+| `fr pins` | P02/P14 IOCR + 12 根 FlexRay 线粘滞高电平 + CUST1 RISA/RISB |
+| `fr regs` | 增加 `CUST1`、`CCHA/CCHB/RISA/RISB/CERA/CERB/AOA/AOB/TXA/TXB/TXENA/TXENB` 解码 |
+| `fr txact` | TEST1 累计 ≥12 ms：AOA/AOB/RXA/RXB/TXA/TXB/TXENA/TXENB + CERA/CERB 前后值 |
+| `fr txview <0\|1> [0..4]` | OB VIEW 5 个 buffer，增加 MBS 全位解码（VFRA/VFRB/FTA/FTB/RCIS/NFIS/CCS…） |
+
+节点名由 `FR0A(ERAY0)/FR1A(ERAY1)` 改为 `FR0(ERAY0)/FR1(ERAY1)`（现在每节点 A+B 两路）。
+
+### 14.4 自动化测试 `tools/flexray_revb_test.py`
+
+单次锁内完成 build(可选)→flash(可选)→20 s 启动风暴等待→全部串口测试→解析断言→总结。
+脚本默认自锁 `/tmp/tc397_bench.lock`；也可在外部 `flock` 内运行（检测继承的锁 fd，不会二次加锁死锁）：
+
+```bash
+cd /home/z/temp/embedded/tc397
+python3 tools/flexray_revb_test.py --build --flash --rounds 10      # 自锁
+flock /tmp/tc397_bench.lock python3 tools/flexray_revb_test.py --build --flash --rounds 10  # 外部锁
+```
+
+日志：`temp/revb_fr_<ts>_{build,flash,boot,mcu,init_ab,status_ab,pins,regs,txact,
+test_a,test_b,test_ab,recv,txview,final_status,final_regs,summary}.log`（每条命令有 `### CMD:`）。
+
+**最终实测（2026-12-16 15:39:24–15:39:55，tag `20261216_153924`，一次锁内 build+flash+全测）：**
+`revb_fr_20261216_153924_summary.log` = **Overall PASS，219/219 checks passed，0 failed**
+（build 1/1、flash 1/1、init_ab 21/21、status_ab 15/15、pins 7/7、regs 5/5、txact 5/5、
+test_a 34/34、test_b 34/34、test_ab 35/35、recv 11/11、txview 24/24、final_status 17/17、final_regs 7/7）。
+板卡：`ChipID=0x8F239793 (CHREV=0x13)`（rev B），GCC Debug text=99360 B。
+
+关键证据（节选自 `temp/revb_fr_20261216_153924_*.log`）：
+
+* `fr init ab`（A+B）：
+  ```
+  FR0(ERAY0) boot: rc=0@OK poc=2(NORMAL_ACTIVE) SUCC1=0x0C004304 CCSV=0x00360302 EIR=0x00000016
+  FR1(ERAY1) boot: rc=0@OK poc=2(NORMAL_ACTIVE) SUCC1=0x0C004304 CCSV=0x00410302 EIR=0x00000016
+  FR0: CCHA=1 CCHB=1 RISA=2 RISB=2 CUST1=0x00002806 CERA=0 CERB=0 TEST1=0x00000000
+  FR1: CCHA=1 CCHB=1 RISA=0 RISB=0 CUST1=0x00000006 CERA=0 CERB=0 TEST1=0x00000000
+  ```
+  `SUCC1=0x0C004305` 为 `ALLSLOTS` 后（bit26 CCHA=1、bit27 CCHB=1）；`EIR=0x16` 为启动期瞬态
+  （CNA+SFBM+CCF），随后 `fr status` 读回 `EIR=0`、`SIR=0x0000CC1C`。
+* `fr test 10 ab`（**10 轮 × 2 方向 × 2 通道 = 40 帧全 OK**）：40 条 OK 行均
+  `chA=1 chB=0 RCIS=1`（chA，slot11/12 的 A 副本）或 `chA=0 chB=1 RCIS=0`（chB），
+  payload 逐字节等于预期（FR0→FR1：`r*16+i`；FR1→FR0：按位取反），且同轮同向 A/B 数据完全一致。
+  首末轮示例：
+  ```
+  [0] FR0->FR1 slot11 chA OK: chA=1 chB=0 RCIS=1 len=16 MBS=0x0F101001 data=000102030405060708090A0B0C0D0E0F
+  [0] FR0->FR1 slot11 chB OK: chA=0 chB=1 RCIS=0 len=16 MBS=0x0E141002 data=000102030405060708090A0B0C0D0E0F
+  [9] FR1->FR0 slot12 chA OK: chA=1 chB=0 RCIS=1 len=16 MBS=0x0F281001 data=6F6E6D6C6B6A69686766656463626160
+  [9] FR1->FR0 slot12 chB OK: chA=0 chB=1 RCIS=0 len=16 MBS=0x0E2C1002 data=6F6E6D6C6B6A69686766656463626160
+  FR selftest[A+B]: PASS (10 rounds, 0 fails, errFails=0)
+  FR selftest: coding errors (TEST1 read-clear): startup FR0 CERA=0 CERB=0 FR1 CERA=0 CERB=0 | test-window FR0 CERA=0 CERB=0 FR1 CERA=0 CERB=0
+    stats FR0(ERAY0): txOk=10 rxOkA=39 rxOkB=39 rxErr=0 CERA=0 CERB=0 chMismatch=0
+    stats FR1(ERAY1): txOk=10 rxOkA=41 rxOkB=41 rxErr=0 CERA=0 CERB=0 chMismatch=0
+  ```
+* `fr test 10 a`（仅 A，**20/20 OK**，PASS）：`CCHA=1 CCHB=0`，
+  FR0/FR1 `rxOkA=20/21、rxOkB=0`（B 隔离，无任何 B 数据帧），rxErr=0、CERA/CERB=0、chMismatch=0。
+* `fr test 10 b`（仅 B，**20/20 OK**，PASS）：`CCHA=0 CCHB=1`，
+  FR0/FR1 `rxOkB=20/21、rxOkA=0`（A 隔离），rxErr=0、CERA/CERB=0、chMismatch=0。
+* `fr txview 0 0 / 1 0`（TX buffer）：`FID=11/12 CHA=1 CHB=1 CFG=1`，
+  `MBS: FTA=1 FTB=1`（两节点各 10 次发送均在 A、B 两通道发出）。
+* `fr txview 0 3/4`、`fr txview 1 1/2`（RX buffer）：A buffer `VFRA=1 VFRB=0 RCIS=1 NFIS=1`，
+  B buffer `VFRA=0 VFRB=1 RCIS=0 NFIS=1`，同 slot 的 A/B buffer 数据字（D0）一致且等于末轮 payload。
+* `fr recv 0 / 1`：
+  ```
+  FR0(ERAY0) last RX chA: slot=12 cycle=... len=16 chA=1 chB=0 RCIS=1 ... data=6f6e6d6c6b6a69686766656463626160
+  FR0(ERAY0) last RX chB: slot=12 cycle=... len=16 chA=0 chB=1 RCIS=0 ... data=6f6e6d6c6b6a69686766656463626160
+  FR1(ERAY1) last RX chA: slot=11 cycle=... len=16 chA=1 chB=0 RCIS=1 ... data=909192939495969798999a9b9c9d9e9f
+  FR1(ERAY1) last RX chB: slot=11 cycle=... len=16 chA=0 chB=1 RCIS=0 ... data=909192939495969798999a9b9c9d9e9f
+  ```
+* `fr txact`：`FR0/FR1: AOA=1 AOB=1 ... CERA 0->0 CERB 0->0`（A、B 总线均有活动）。
+* 最终 `fr status`（停在 A+B NORMAL_ACTIVE）：两节点 `POC=2`、`CCHA=1 CCHB=1`、
+  `rxOkA=rxOkB=197/199`、`rxErr=0`、`chMismatch=0`、`EIR=0`；
+  `fr regs` 复核 `SUCC1=0x0C004305`、`CCSV=0x00360302/0x00410302`、`EIR=0`、`TEST1=0`。
+
+### 14.5 调试记录与未决项（如实说明）
+
+* **模式切换 CERA/CERB=5 根因**：153409 那轮中 `test_a` 的 FR0 `CERA=5`、`test_ab` 的
+  FR0 `CERB=5`（`test_b` 为 0，final status 首读后为 0）。定位为**模式切换瞬态**：
+  `frd_startup()` 逐个节点启动时，FR1 仍在旧模式持续发帧，FR0 重新 CONFIG/WAKEUP 在
+  同一通道与旧帧冲突产生 coding error。修复：`frd_startup()` 先全节点 FREEZE/HALT 再逐个
+  启动（等同冷启动顺序）；同时把 TEST1.CERA/CERB 的启动期与测试期计数分开记录与判定。
+  修复后 153924 轮三模式 startup/test-window 均为 0；但**若只冷启动后直接跑 A+B 不复位**
+  仍建议以脚本日志为准。
+* **未做/风险**：
+  * 仅验证 GCC Debug 构建（TASKING/ADS 与 Release 未为 rev B 重编验证；改动为通用 C 代码）。
+  * 每个模式 10 轮、单次自动化运行；未做长时间 soak/温度/EMC 测试。
+  * TEST1 的引脚回读位 `RXA/RXB/TXA/TXB/TXENA/TXENB` 恒 0 原因未查（不影响结论，证据改用
+    AOA/AOB + peer A/B RX + MBS.FTA/FTB + GPIO 电平）。
+  * 模式切换瞬态（未 halt 对端时）CERA/CERB 会记到切换后首个 mode 的测试里；已通过驱动
+    先全 halt 规避并在 selftest 中显式分离启动期/测试期计数。
 
 ---
 

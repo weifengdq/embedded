@@ -23,6 +23,7 @@
 #include "IfxGeth_reg.h"
 #include "UART_Logging.h"
 #include "shell_port.h"
+#include "IfxGeth_Phy_Yt8011an_mon.h"
 #include "Dts/Dts/IfxDts_Dts.h"
 #include "Dts/Std/IfxDts.h"
 #include "IfxScu_reg.h"
@@ -287,6 +288,7 @@ void core0_main (void)
     ip_addr_t gateway   = IPADDR4_INIT_BYTES(192, 168,   0,   1);
 
     Ifx_Lwip_init_with_ip(ethAddr, ipAddr, netMask, gateway);
+    PhyMon_init();
 
 #if LWIP_TCP
     lwiperf_start_tcp_server_default(lwiperf_report, NULL);
@@ -308,6 +310,7 @@ void core0_main (void)
     {
         Ifx_Lwip_pollTimerFlags();
         Ifx_Lwip_pollReceiveFlags();
+        PhyMon_poll();
         /* Shell is non-critical: poll at most 1kHz or when RX pending, to keep GETH line-rate */
         if (Shell_HasPending() || g_TickCount_1ms != lastShellTick) {
             UART_Poll();

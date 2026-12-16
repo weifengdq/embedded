@@ -11,6 +11,11 @@
 > `tc397_lwip_iperf`、`tc397_sdmmc`、`tc397_tlf35584`、`tc397_uart_lettershell`。
 > 每个子工程的 README 仍是该外设的详细文档，本 README 只讲合并后的工程。
 > **8 个原工程未被修改**，所有改动都在 `tc397_selftest/` 内（见第 8 节）。
+>
+> **rev B 新板说明（2026-12-16）**：第 1~14 节记录的是旧板 **rev A**
+> （SAK-TC397XX-256F300S BD，ChipID 0xAF239793，32GB TF 卡）的数据，保留作历史参考；
+> 新板 **rev B**（SAL-TC397XXP-256F300S BD，ChipID 0x8F239793，64GB FAT32 TF 卡，
+> AN23 分压 R36 1K→2K）的适配、实测与 SD 诊断见 **第 15 节**。
 
 ---
 
@@ -156,9 +161,9 @@ stat                不跑测试，直接打印各外设当前状态
 
 | # | 项 | 判定 |
 | --- | --- | --- |
-| 1 | CORE/CLOCK | ChipID ≠ 0，CPU ≥ 100 MHz，STM = 100 MHz |
+| 1 | CORE/CLOCK | ChipID ≠ 0，CPU ≥ 100 MHz，STM = 100 MHz；打印识别出的 board rev（rev A/B，未知值兜底） |
 | 2 | UART0 | 从 `BITCON/BRG` 反算的波特率 = 921600 ±3%（实测 921659），发 64 字节突发成功，RX 无溢出 |
-| 3 | ADC | 33 个采样通道全部读成功；VUC/3V3/1V25/0V9 四条电源轨在容差内 |
+| 3 | ADC | 33 个采样通道全部读成功；VUC/3V3/1V25/0V9 四条电源轨在容差内；已知板版本时另核对 AN23 HW_VERSION 换算 VUC 与 AN16 的偏差 ≤ 0.40V |
 | 4 | CAN x12 | 6 对线、双向各 1 帧 FD+BRS(1M/5M) 收发一致（每方向允许重试 1 次） |
 | 5 | FLEXRAY | FR0A/FR1A 都进 NORMAL_ACTIVE，双向 3 轮 × 2 方向 = 6/6 帧内容一致 |
 | 6 | TLF35584 | SPI 链路 OK（DEVSTAT 读回 MISO 有效），DEVSTAT.STATE = NORMAL |
@@ -296,6 +301,10 @@ FlexRay 未启动时显示 `FR0A not prepared / FR1A not prepared`（正常：�
 
 > SD 写速度有个别时候会掉到 ~4000 KB/s（卡的内部 GC），多数测量在 11000~11300 KB/s；
 > 读一直稳定在 17.2~18.9 MB/s。
+>
+> **rev B 复测更正（2026-12-16）**：8 KB 缓冲并不触发"读-改-写"（`f_write()` 在扇区对齐时
+> 直接 `disk_write()` 16 扇区），只是拆成更多、更小的多块写命令；rev B 64GB 卡上的
+> 缓冲/卡实测对比见 §15.3。
 
 **两个值得注意的实测结论**
 
@@ -971,3 +980,191 @@ DAP 直读寄存器（`aurix_flasher -read`）确认：`CHCTR3=0x00030000`（RES
 - `../tc397_uart_lettershell/README.md`、`../tc397_adc/README.md`、`../tc397_can_x12/README.md`、
   `../tc397_flexray/README.md`、`../tc397_tlf35584/README.md`、`../tc397_sdmmc/README.md`、
   `../tc397_lan8651_t1s/README.md`、`../tc397_lwip_iperf/README.md` —— 各外设的详细文档
+
+---
+
+## 15. rev B 新板适配（2026-12-16）
+
+> 固件：Ubuntu26 + tricore-elf-gcc 13.4.1 Debug（`build/gcc`），`FW Dec 16 2026 15:01:15`；
+> 日志：`../temp/revb_core_regression.log`（整段在 `/tmp/tc397_bench.lock` 内运行，
+> 由 `../tools/revb_core_test.py --boot-reset` 驱动）、`revb_core_build_selftest.log`、
+> `revb_core_flash_selftest.log`。
+
+### 15.1 板卡差异与 ChipID / board rev 识别
+
+| 项 | rev A 旧板 | rev B 新板 |
+| --- | --- | --- |
+| 板上芯片 | SAK-TC397XX-256F300S BD | SAL-TC397XXP-256F300S BD |
+| SCU_CHIPID 实测 | `0xAF239793`（CHREV=0x13） | `0x8F239793`（CHREV=0x13） |
+| 屏蔽 UCODE 后 base | `0xAF019793` | `0x8F019793` |
+| TF 卡 | 32GB microSD FAT32 | 64GB TF FAT32（60906 MiB） |
+| AN23 R36 | 1K（10K+1K，pin=VUC/11） | 2K（10K+2K，pin=VUC/6） |
+| SD 32KB 缓冲写/读 | 5825~11130 / 17210~19801 KB/s | 4366~5043 / 16169~16227 KB/s（见 §15.3） |
+
+* 两板实测 ChipID 只差 bit29（VART 位）：`0xAF239793` vs `0x8F239793`；UCODE 字段
+  [23:17] 实测为 0x11（贡献 `0x220000`，datasheet addendum 注明该字段不是芯片身份），
+  屏蔽后 base 为 `0xAF019793` / `0x8F019793`；datasheet addendum v1.5 Table 1 对
+  BD step `SAL-TC397XP-256F300S BD` 给出的 Chip ID 正是 `0x8F019793`。
+* 新增 `App/board.h`：`Board_Detect()` 屏蔽 UCODE 后比较 base，`Board_RevName()` 返回
+  `rev A`/`rev B`/`unknown`，`Board_PartName()` 返回对应料号；未知值走 `unknown` 兜底，
+  不误判也不让 CORE/CLOCK FAIL。
+* 启动日志、`mcu`、`version`、`uid`、`selftest` 表头、`selftest` CORE/CLOCK 项、`stat`
+  均打印 board rev；实测（rev B）：
+```
+ChipID: 0x8F239793 CHREV=0x13 board: rev B (SAL-TC397XXP-256F300S BD)  SCU_ID: 0x00C4C0C1 RSTSTAT: 0x10010010
+
+=== MCU Info ===
+ChipID  : 0x8F239793 (CHREV=0x13, base 0x8F019793)
+Board   : rev B (SAL-TC397XXP-256F300S BD)
+...
+ 1 CORE/CLOCK   PASS  ChipID 0x8F239793 (rev B) CPU 300 MHz STM 100 MHz tick 1622 ms
+
+ MCU      : ChipID 0x8F239793 (rev B)  CPU 300 MHz  STM 100 MHz  temp 23 C  uptime 24087 ms
+```
+* `CORE/CLOCK` 判定不变：ChipID≠0 + CPU≥100MHz + STM=100MHz；rev A/rev B 均 PASS。
+
+### 15.2 ADC：AN23 分压改动、selftest 判定与全表实测
+
+| 项 | rev A | rev B |
+| --- | --- | --- |
+| R35 / R36 | 10K / 1K | 10K / 2K |
+| AN23 引脚电压 | VUC/11（≈0.30V） | VUC/6（≈0.55V） |
+| 换算 | `vuc = pin * 11` | `vuc = pin * 6` |
+| 本次实测 AN23 | — | pin=0.552V raw=452 -> **vuc~3.311V**（AN16 VUC=3.308V） |
+
+* 改动：`App/adc.h` 的 `Adc_HwVer_ToVuc()` 由 `*11.0f` 改为 `*6.0f`；`App/adc.c` AN23
+  行注释、`Shell/shell_adc.c` 文件头与 `adc` 末尾图例改为
+  `HW_VERSION vuc~=pin*6 (rev B 10K+2K)`；`tc397_adc` 三处同步（两工程 `App/adc.*`、
+  `Shell/shell_adc.c` 逐字节一致）。旧固件按 `*11` 在 rev B 输出 `vuc~6.056V` 是错的。
+* `selftest` ADC 阈值复核：VUC 3.31±0.35、3V3 3.25±0.35、1V25 1.24±0.15、0V9 0.92±0.12
+  在新板实测值下都留有充足余量；另新增 AN23 一致性检查：已知板版本时按板 rev 换算
+  VUC（rev B `*6`，rev A `*11`，未知 rev 跳过），与 AN16 直测 VUC 偏差 >0.40V 才计 bad。
+  实测偏差 0.002~0.003V，证据串：
+  `VUC=3.31(3.31) 3V3=3.28(3.25) 1V25=1.25(1.24) 0V9=0.91(0.92) HW=3.31(3.31)`
+  与 `HW_VERSION AN23 -> VUC 3.311V vs AN16 VUC 3.308V (rev B 10K+2K, *6 divider)`。
+* rev B 全表实测（`temp/revb_core_regression.log` 中 `adc`）：
+
+| AN | 信号 | Pin (V) | Raw | 换算/说明 |
+| --- | --- | --- | --- | --- |
+| AN08 | VPREREG | 0.348 | 285 | ext 5.798V |
+| AN09 | VS1 | 0.685 | 561 | ext 11.414V |
+| AN10 | VBAT | 0.706 | 578 | ext 11.759V |
+| AN11 | ETH_INH | 0.197 | 161 | ext 3.276V |
+| AN12 | CAN0_INH | 0.697 | 571 | ext 11.617V（CAN 初始化后 INH 约 11.6V） |
+| AN13 | IG | 0.719 | 589 | ext 11.983V |
+| AN14 | HSS0 | 0.000 | 0 | ext 0.000V（HSS 关断） |
+| AN15 | HSS1 | 0.000 | 0 | ext 0.000V（HSS 关断） |
+| AN16 | VUC | 3.308 | 2710 | 直连 |
+| AN20 | 3V3 | 3.286 | 2692 | 直连 |
+| AN21 | 1V25 | 1.251 | 1025 | 直连 |
+| AN22 | 0V9 | 0.911 | 746 | 直连 |
+| AN23 | HW_VERSION | 0.552 | 452 | **vuc~3.311V**（×6，与 AN16 吻合） |
+| AN35 | T1S_INH | 3.281 | 2688 | 直连 |
+| AN40 | EXTADC0 | 0.721 | 591 | ext 12.024V（外接 12V） |
+| AN47 | EXTADC7 | 0.719 | 589 | ext 11.983V（外接 12V） |
+| AN41~46 | EXTADC1~6 | 0.000~0.001 | 0~1 | 悬空≈0V |
+| AN0~7/30/31/34 | SPARE | 0.374~0.405 | 306~332 | 悬空预留 |
+| AN17~19/24~29/32/33/36~39 | P40-GPIO | — | — | Reserved，不采样 |
+
+* `tc397_adc` 工程已编译并烧录实测一次（`temp/revb_core_adc_project.log`）：`adc` 输出与
+  上表一致（AN16 3.309V、AN20 3.290V、AN21 1.251V、AN22 0.908V、AN23 pin 0.552V
+  vuc~3.311V），图例为 `HW_VERSION vuc~=pin*6 (rev B 10K+2K)`；测完已重新烧回
+  `tc397_selftest` 固件（`temp/revb_core_flash_selftest_final.log`）。
+
+### 15.3 SD 64GB FAT32：容量、写性能诊断与 3 次重复数据
+
+**卡/文件系统状态**（`sd init` / `sd info` / `sd free` / `sd clk meas`）：
+```
+SDMMC: RCA=0xAAAA state=0x00 type=SDmem cap=SDHC/SDXC(block)(0x0C)
+Clk: SDCLK=50000 kHz (CLKCTL=0x000F FREQ_SEL=0 PRESET_VAL_ENABLE=1)
+Capacity: 124735488 sectors x 512B = 60906 MiB (~59.5 GiB)
+  source: read probe (34 CMD17 attempts) - this IP does not latch R2, see 'sd csd'
+FS: FAT32, cluster=64 sectors, free=1948192 clusters (~60881 MiB)
+clk meas: data phase 21 us/block -> effective SDCLK = 48311 kHz (nominal 50 MHz)
+```
+* **cluster = 64 sectors = 32 KB**（不是 64 KB）；与旧 32GB 卡相同。
+* **写慢不是 64KB cluster 造成的读-改-写**：自检 32KB 缓冲恰好等于 1 个 cluster，
+  `f_write()` 从文件偏移 0（扇区/簇对齐）整簇写，直接调用 `disk_write()`（64 块），
+  无 RMW；`sd write` 的 8KB 分块在扇区对齐时同样直接 `disk_write()` 16 块，无 RMW。
+  因此**不把自检缓冲升到 64KB**（保持 LMU 32KB；且 64KB = 2 个 32KB cluster，只是两次写）。
+* 写速度随缓冲/测试方式变化很大（3 次重复，rev B）：
+  | 命令（缓冲） | 写 | 读 | 备注 |
+  | --- | --- | --- | --- |
+  | `selftest` / `selftest all`（32KB 单次写） | **5043 / 5021 / 4366 KB/s** | 16218 / 16169 / 16227 KB/s | 3 次；另 15:00 两次 4972/5152；早期旧固件一次 1825 为离群值 |
+  | `bench sd 2`（32KB 缓冲，2MB） | 6965 / 7340 / 7907 / 8641 KB/s | 16253 KB/s | 含 `bench` 默认那次，共 4 次 |
+  | `bench sd 8`（32KB 缓冲，8MB） | 8216 KB/s | 16318 KB/s | — |
+  | `sd bench 4`（8KB 缓冲，4MB） | 3250 / 3346 / 3170 KB/s | 11838 / 12047 / 11838 KB/s | 3 次 |
+  | `sd bench 8`（8KB 缓冲，8MB） | 3065 KB/s | 11441 KB/s | — |
+  | `sd write` 32KB（8KB 分块+close） | 1777 / 1000 / 1600 KB/s（18/32/20 ms） | 10666 KB/s（3ms） | 文件小、固定开销占比大 |
+  | `sd write` 64KB / 128KB / 256KB / 512KB / 1MB / 4MB | 2064 / 2723 / 3160 / 3200 / 3250 / 3271 KB/s | — | 早期诊断，随文件增大趋近 3.2 MB/s |
+* 结论：
+  1. 32KB 缓冲（=1 cluster）确实比 8KB 缓冲快约 **2.2~2.7 倍**（写 7.0~8.6 vs 3.1~3.4 MB/s；
+     读 16.2 vs 11.4~12.0 MB/s），旧 README "对缓冲敏感" 方向正确，但机制是**多块写
+     命令大小/次数**，不是读-改-写；32KB 已是本卡最优，无需 64KB。
+  2. 新 64GB 卡的持续写（32KB 缓冲 7.0~8.6 MB/s）低于旧 32GB 卡（10.8~11.3 MB/s），
+     32KB 单文件写 4.4~5.0 MB/s（旧卡 5.8~11.1）；读 16.2 MB/s（旧卡 17~19.8）。
+     慢主要来自卡本身的写入特性/状态波动；自检 1825 KB/s 是单次离群，本轮 5 次为
+     4366~5152 KB/s。固件侧（ADMA 50MHz/4-bit、32KB 缓冲）已验证无配置瓶颈。
+  3. **异常记录**：2026-12-16 14:54 诊断中 `sd bench 4` 曾 1 次写失败于 3800/4096KB：
+     `write FAILED at 3800/4096 KB: DISK_ERR(hard error in low level disk I/O)`，下一条
+     `sd bench 4` 重试即成功（`sd st`: disk_status=0x00、R1=0x00000900 TRAN、lock=0；
+     `sd regs`: EISTR=0、NISTR=0x0008）。其后稳定性测试 3 次、本轮回归 3 次 `sd bench 4`
+     + 1 次 `sd bench 8` 均通过（约 1/9 次失败，间歇性，未定位到固定条件，列为风险项）。
+
+### 15.4 rev B 回归结果（`temp/revb_core_regression.log`）
+
+* `selftest all` 连续 2 次：**9 PASS / 0 FAIL / 1 SKIP -> OVERALL PASS**，内容一致：
+  CORE/CLOCK rev B PASS；UART0 921659 baud 8N1 PASS；ADC 33/48 ch、0 err、0 rail bad、
+  HW=3.31(3.31) PASS；CAN 12/12 links、0 fail/retried PASS；FlexRay FR0A/FR1A
+  NORMAL_ACTIVE、6/6 frames PASS；TLF35584 DEVSTAT 0xFA NORMAL、SPI link ok PASS；
+  SD 60906 MiB FAT32、32KB w 5043/5021、r 16218/16169、verify OK PASS；
+  LAN8651 T1S PLCA on、link up PASS；GETH 1000M full-duplex link-up PASS；NET(PC) SKIP。
+* `selftest core` / `selftest adc` / `selftest sd` 单组模式实测各只打印对应项并 PASS
+  （修复了原先 `cmd_selftest` 忽略 `<key>`、任何参数都跑全量的问题；见 §15.5）。
+* `bench`（rev B）：UART 4096B / 33560 us（3072B 节流理论 33333 us，+0.7%）；
+  CAN0→1 3450 frames/500ms = 6900 frame/s（约 3532 kbit/s 净荷，RX overflow 0）；
+  FlexRay 200 frame/s；SD 2MB 写 6965 KB/s、读 16253 KB/s、verify OK。
+* 日志文件：`temp/revb_core_regression.log`（完整串口会话，含开机日志）、
+  `temp/revb_core_baseline1.log`（改前基线：ChipID/AN23*11/SD 状态）、
+  `temp/revb_core_sd_diag1.log`、`revb_core_sd_diag2.log`、`revb_core_sd_stab1.log`、
+  `revb_core_adc_project.log`、`revb_core_build_*.log`、`revb_core_flash_*.log`。
+* 复现命令（均在 bench 锁内）：
+```bash
+# 编译（锁外）
+cd /home/z/temp/embedded/tc397/tc397_selftest && ./build.sh build
+cd /home/z/temp/embedded/tc397/tc397_adc     && ./build.sh build
+
+# 烧录 selftest + 整段回归（持锁）
+flock /tmp/tc397_bench.lock bash -lc '
+  cd /home/z/temp/embedded/tc397/tc397_selftest && ./build.sh download &&
+  python3 /home/z/temp/embedded/tc397/tools/revb_core_test.py --boot-reset \
+    --boot-timeout 25 --log /home/z/temp/embedded/tc397/temp/revb_core_regression.log'
+```
+
+### 15.5 改动文件汇总（本轮 rev B）
+
+| 文件 | 改动 |
+| --- | --- |
+| `tc397_selftest/App/board.h` | **新增**：ChipID→board rev 识别（`0xAF239793`/`0x8F239793`，屏蔽 UCODE，unknown 兜底） |
+| `tc397_selftest/App/adc.h` / `App/adc.c` | AN23 `Adc_HwVer_ToVuc` `*11`→`*6`，注释更新 |
+| `tc397_selftest/Shell/shell_adc.c` | 注释与图例 `vuc~=pin*6 (rev B 10K+2K)` |
+| `tc397_selftest/App/selftest.h` / `App/selftest.c` | CORE/表头/stat 打印 board rev；ADC 增加 AN23 HW_VERSION 一致性检查；`s_det` 112→160；新增 `Selftest_RunOne()`；SD 缓冲注释更新（缓冲仍 32KB） |
+| `tc397_selftest/Shell/shell_port.c` | `version`/`mcu`/`uid` 打印 board rev；`selftest <key>` 改走 `Selftest_RunOne()` |
+| `tc397_selftest/Cpu0_Main.c` | 启动 ChipID 行增加 board rev/料号；文件头 SD 注释更新 |
+| `tc397_adc/App/adc.h` / `App/adc.c` / `Shell/shell_adc.c` | 与 selftest 相同的 `*6` 与注释/图例改动 |
+| `tc397_adc/README.md` | §1.3 AN23 说明 + 新增 §11 rev B 适配 |
+| `tc397_selftest/README.md` | 顶部 rev B 注明、§4.1 判定补充、§5.1 更正注、新增本节 §15 |
+| `tc397/tools/revb_core_test.py` | **新增**：整段回归串口脚本（持锁运行，自动复位抓启动日志，保存 `temp/revb_core_*.log`） |
+
+### 15.6 已知问题 / 未决项 / 风险
+
+* **SD 间歇性写失败（风险）**：1/9 次 `sd bench 4` 在 3800/4096KB 报 `DISK_ERR`，重试恢复；
+  未复现固定条件，不排除卡内部 GC/写超时或 64GB 卡本身问题；建议后续换卡对比/长稳测试。
+* **SD 写性能**：64GB 卡 32KB 缓冲持续写 7.0~8.6 MB/s、单 32KB 4.4~5.0 MB/s，低于旧 32GB
+  卡；读 16.2 MB/s；属卡特性，固件无进一步优化项（ADMA 分块/缓冲/时钟均已验证）。
+* **ADC 兼容性**：`Adc_HwVer_ToVuc()` 固定 `*6`；若把本固件直接跑在 rev A 板，AN23 的
+  `vuc~` 需 ×11（`selftest` ADC 内部已按 ChipID 自动选，但 `adc` 命令显示仍按 ×6）。
+* **阶段未验证**：TASKING/ADS 构建未在本轮跑（环境只有 Linux GCC 13.4.1）；改动为
+  工具链无关的 C 代码。`selftest` 的单 32KB 写速度波动大（1.8~5.2 MB/s），若用于产线
+  判定不应设硬性 write KB/s 阈值（当前只判 verify OK）。
+* 其它外设的 rev B 适配（HSS/LIN/FlexRay/Ethernet）由各自任务负责，不在本节范围。

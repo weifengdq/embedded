@@ -8,6 +8,7 @@
 #include "IfxScuWdt.h"
 #include "IfxPort.h"
 #include "IfxGeth_Phy_Yt8011an.h"
+#include "IfxGeth_Phy_Yt8011an_mon.h"
 #include "Dts/Dts/IfxDts_Dts.h"
 #include "Dts/Std/IfxDts.h"
 #include "IfxScu_reg.h"
@@ -682,6 +683,47 @@ static int cmd_ytinit(int argc, char *argv[])
     return 0;
 }
 
+/* lmon [stat|on|off|dump|clear|recover on|off] - link-down monitor */
+static int cmd_lmon(int argc, char *argv[])
+{
+    Shell *shell = shellGetCurrent();
+    if (argc < 2 || strcmp(argv[1], "stat") == 0) {
+        PhyMon_stat();
+        return 0;
+    }
+    if (strcmp(argv[1], "on") == 0) {
+        g_phy_mon_enable = 1;
+        shellPrint(shell, "lmon on\r\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "off") == 0) {
+        g_phy_mon_enable = 0;
+        shellPrint(shell, "lmon off\r\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "dump") == 0) {
+        PhyMon_dump();
+        return 0;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        PhyMon_clear();
+        shellPrint(shell, "lmon clear (base linkloss=%u)\r\n", (unsigned)g_phy_mon_stats.linkloss_base);
+        return 0;
+    }
+    if (strcmp(argv[1], "recover") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "on") == 0) {
+            g_phy_mon_recover = 1;
+            shellPrint(shell, "lmon recover on (>2s down -> PHY re-init)\r\n");
+        } else {
+            g_phy_mon_recover = 0;
+            shellPrint(shell, "lmon recover off\r\n");
+        }
+        return 0;
+    }
+    shellPrint(shell, "usage: lmon [stat|on|off|dump|clear|recover on|off]\r\n");
+    return -1;
+}
+
 static int cmd_mem(int argc, char *argv[])
 {
     (void)argc; (void)argv;
@@ -713,6 +755,7 @@ SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), ex
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), mmd, cmd_mmd, MMD reg);
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), link, cmd_link, link status);
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), ytinit, cmd_ytinit, YT8011 re-init);
+SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), lmon, cmd_lmon, PHY link monitor);
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), ifconfig, cmd_ifconfig, netif info);
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), ethstat, cmd_ethstat, eth counters);
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0)|SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN), geth, cmd_geth, GETH regs);

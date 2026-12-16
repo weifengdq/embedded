@@ -1,10 +1,24 @@
-/* flexray_dual.c — TC397 dual-ERAY FlexRay self-test driver (FR0A + FR1A, channel A).
+/* flexray_dual.c — TC397 dual-ERAY FlexRay self-test driver (FR0 + FR1, A/B channels).
  *
  * Approach: both ERAY0 and ERAY1 are configured as coldstart/sync nodes with
  * the same 10 Mbit/s cluster timing (static segment: 91 slots x 24 MT,
  * 16-byte static payload, 5 ms cycle of 3636 MT). FR0 owns static slot 11,
  * FR1 owns static slot 12, so no two transmitters collide. Each controller
- * carries 3 message buffers: buf0 = TX key slot, buf1/buf2 = RX slots 11/12.
+ * carries 5 message buffers:
+ *   buf0 = TX key slot, channel filter follows the selected mode
+ *          (A+B: CHA=1,CHB=1 -> same frame on both channels;
+ *           A only: CHA=1,CHB=0; B only: CHA=0,CHB=1)
+ *   buf1 = RX slot 11 channel A   buf2 = RX slot 11 channel B
+ *   buf3 = RX slot 12 channel A   buf4 = RX slot 12 channel B
+ * Per-channel RX buffers let the host prove each physical bus separately:
+ * the frame header flags (MBS.VFRA/VFRB/RCIS) and payload of channel A and
+ * channel B are captured and checked independently.
+ *
+ * rev B hardware (all four NCV7383 populated):
+ *   ERAY0: A TXDA P02.0 / TXENA P02.4 / RXDA2 P02.1
+ *          B TXDB P02.2 / TXENB P02.5 / RXDB2 P02.3
+ *   ERAY1: A TXDA P14.10 / TXENA P14.9 / RXDA0 P14.8
+ *          B TXDB P14.5 / TXENB P14.6 / RXDB0 P14.7
  *
  * The POC bring-up is blocking with millisecond timeouts (driven by
  * g_TickCount_1ms from the STM tick) so shell commands get a deterministic
@@ -28,23 +42,40 @@ typedef struct
     IfxEray_Header      txHdr;
     IfxEray_SlotConfig  txSlot;
     uint32              txData[32];
-    IfxEray_Header      rxHdr[2];
-    IfxEray_SlotConfig  rxSlot[2];
+    IfxEray_Header      rxHdr[FRD_RX_BUF_COUNT];
+    IfxEray_SlotConfig  rxSlot[FRD_RX_BUF_COUNT];
     uint16              keySlot;
     uint32              txSeq;
-    FrdRxFrame          lastRx;
+    FrdRxFrame          lastRx;                    /* last valid data frame, any channel */
+    FrdRxFrame          lastRxCh[2];               /* last valid data frame per channel */
+    FrdRxFrame          lastRxBuf[FRD_RX_BUF_COUNT]; /* last valid data frame per RX buffer */
     FrdCounters         cnt;
     uint8_t             prepared;
+    uint8_t             dirty;                     /* configs need rebuild on next frd_prepare */
     /* Per-RX-buffer last-seen signature for change detection (no NDAT). */
-    uint8_t             seenValid[2];
-    uint16_t            seenSlot[2];
-    uint8_t             seenCycle[2];
-    uint8_t             seenLen[2];
-    uint32              seenW0[2];
-    uint32              seenMbs[2];
+    uint8_t             seenValid[FRD_RX_BUF_COUNT];
+    uint16_t            seenSlot[FRD_RX_BUF_COUNT];
+    uint8_t             seenCycle[FRD_RX_BUF_COUNT];
+    uint8_t             seenLen[FRD_RX_BUF_COUNT];
+    uint32              seenW0[FRD_RX_BUF_COUNT];
+    uint32              seenMbs[FRD_RX_BUF_COUNT];
+    uint32              rxBufSeq[FRD_RX_BUF_COUNT]; /* accepted data frame counter per buffer */
 } FrdNode;
 
 static FrdNode s_nodes[FRD_NODE_COUNT];
+static int s_chMode = FRD_CH_MODE_AB;
+
+/* RX buffer index (1..4) for slot/channel; slot must be 11 or 12. */
+static int frd_rx_buf_index(uint16_t slot, uint8_t ch)
+{
+    if ((slot != FRD_SLOT_NODE0) && (slot != FRD_SLOT_NODE1)) {
+        return -1;
+    }
+    if ((ch != FRD_CH_A) && (ch != FRD_CH_B)) {
+        return -1;
+    }
+    return 1 + (((slot == FRD_SLOT_NODE1) ? 1 : 0) * 2) + (int)ch;
+}
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */
@@ -52,7 +83,37 @@ static FrdNode s_nodes[FRD_NODE_COUNT];
 
 const char *frd_node_name(int node)
 {
-    return (node == FRD_NODE0) ? "FR0A(ERAY0)" : (node == FRD_NODE1) ? "FR1A(ERAY1)" : "?";
+    return (node == FRD_NODE0) ? "FR0(ERAY0)" : (node == FRD_NODE1) ? "FR1(ERAY1)" : "?";
+}
+
+const char *frd_channel_mode_name(int mode)
+{
+    switch (mode) {
+    case FRD_CH_MODE_AB: return "A+B";
+    case FRD_CH_MODE_A:  return "A-only";
+    case FRD_CH_MODE_B:  return "B-only";
+    default:             return "?";
+    }
+}
+
+void frd_set_channel_mode(int mode)
+{
+    if ((mode < FRD_CH_MODE_AB) || (mode > FRD_CH_MODE_B)) {
+        return;
+    }
+    if (mode != s_chMode) {
+        s_chMode = mode;
+        for (int i = 0; i < FRD_NODE_COUNT; i++) {
+            if (s_nodes[i].prepared) {
+                s_nodes[i].dirty = 1;
+            }
+        }
+    }
+}
+
+int frd_channel_mode(void)
+{
+    return s_chMode;
 }
 
 const char *frd_poc_name(int poc)
@@ -239,6 +300,7 @@ static int frd_wait_poc_any(FrdNode *n, const uint8_t *wants, int nWant, uint32_
 static void frd_fill_cluster(FrdNode *n)
 {
     IfxEray_Eray_ControllerConfig *c = &n->nodeCfg.controllerConfig;
+    int mode = s_chMode;
 
     c->networkVectorLength = 0U;
     c->latestTransmissionStart = 249U;
@@ -262,13 +324,15 @@ static void frd_fill_cluster(FrdNode *n)
     c->succ1Config.syncFrameTransmitted = TRUE;
     c->succ1Config.maxColdStartAttempts = 8U;
     c->succ1Config.numberOfCyclePairsForActive = 0U;
-    c->succ1Config.wakeupPatternChannel = IfxEray_WakeupChannel_a;
+    c->succ1Config.wakeupPatternChannel = (mode == FRD_CH_MODE_B) ?
+                                          IfxEray_WakeupChannel_b : IfxEray_WakeupChannel_a;
     c->succ1Config.transmissionSlotMode = IfxEray_TransmissionSlotMode_all;
     c->succ1Config.clockSyncErrorHalt = FALSE;
     c->succ1Config.channelASymbolTransmitted = FALSE;
     c->succ1Config.channelBSymbolTransmitted = FALSE;
-    c->succ1Config.channelAConnectedNode = TRUE;
-    c->succ1Config.channelBConnectedNode = FALSE;   /* B not populated */
+    /* rev B: both channels populated; mode selects A+B / A-only / B-only. */
+    c->succ1Config.channelAConnectedNode = (mode != FRD_CH_MODE_B) ? TRUE : FALSE;
+    c->succ1Config.channelBConnectedNode = (mode != FRD_CH_MODE_A) ? TRUE : FALSE;
 
     c->succ2Config.listenTimeOut = 401202U;
     c->succ2Config.listenTimeOutNoise = IfxEray_ListenTimeOutNoise_2;
@@ -312,10 +376,12 @@ static void frd_fill_message_ram(FrdNode *n)
 {
     IfxEray_Eray_MessageRAMConfig *m = &n->nodeCfg.messageRAMConfig;
     const uint16_t rxSlots[2] = { FRD_SLOT_NODE0, FRD_SLOT_NODE1 };
+    int txA = (s_chMode != FRD_CH_MODE_B) ? 1 : 0;
+    int txB = (s_chMode != FRD_CH_MODE_A) ? 1 : 0;
 
-    m->firstDynamicBuffer = 3U;         /* buffers 0..2 are static */
-    m->numberOfMessageBuffers = 3U;
-    m->fifoBufferStartIndex = 3U;
+    m->firstDynamicBuffer = 5U;         /* buffers 0..4 are static */
+    m->numberOfMessageBuffers = 5U;
+    m->fifoBufferStartIndex = 5U;
     m->fifoDepth = 0U;
     m->fifoConfigured = FALSE;
     m->bufferReconfigEnabled = TRUE;
@@ -326,12 +392,13 @@ static void frd_fill_message_ram(FrdNode *n)
     m->fifoNullFramesRejected = FALSE;
     m->frameIdFilter = 0x7FFU;
 
-    /* buf0: TX key slot, continuous, channel A, startup+sync frame. */
+    /* buf0: TX key slot, continuous, channel filter follows the mode
+     * (CHA=1,CHB=1 transmits the same frame on both channels). */
     memset(&n->txHdr, 0, sizeof(n->txHdr));
     n->txHdr.frameId = n->keySlot;
     n->txHdr.cycleCode = FRD_CYCLE_CODE;
-    n->txHdr.channelAFiltered = TRUE;
-    n->txHdr.channelBFiltered = FALSE;
+    n->txHdr.channelAFiltered = (txA != 0) ? TRUE : FALSE;
+    n->txHdr.channelBFiltered = (txB != 0) ? TRUE : FALSE;
     n->txHdr.bufferDirection = IfxEray_BufferDirection_transmit;
     n->txHdr.transmitPayloadIndicatior = FALSE;
     n->txHdr.transmissionMode = IfxEray_TransmissionMode_continuous;
@@ -351,13 +418,16 @@ static void frd_fill_message_ram(FrdNode *n)
     m->slotControl[0] = &n->txSlot;
     m->data[0] = n->txData;
 
-    /* buf1/buf2: RX slots 11/12, channel A. */
-    for (int i = 0; i < 2; i++) {
+    /* buf1..buf4: RX slots 11/12, one buffer per (slot, channel):
+     * i=0 -> slot11 A, i=1 -> slot11 B, i=2 -> slot12 A, i=3 -> slot12 B. */
+    for (int i = 0; i < (int)FRD_RX_BUF_COUNT; i++) {
+        uint16_t slot = rxSlots[i >> 1];
+        uint8_t ch = (uint8_t)(i & 1);
         memset(&n->rxHdr[i], 0, sizeof(n->rxHdr[i]));
-        n->rxHdr[i].frameId = rxSlots[i];
+        n->rxHdr[i].frameId = slot;
         n->rxHdr[i].cycleCode = FRD_CYCLE_CODE;
-        n->rxHdr[i].channelAFiltered = TRUE;
-        n->rxHdr[i].channelBFiltered = FALSE;
+        n->rxHdr[i].channelAFiltered = (ch == FRD_CH_A) ? TRUE : FALSE;
+        n->rxHdr[i].channelBFiltered = (ch == FRD_CH_B) ? TRUE : FALSE;
         n->rxHdr[i].bufferDirection = IfxEray_BufferDirection_receive;
         n->rxHdr[i].transmitPayloadIndicatior = FALSE;
         n->rxHdr[i].transmissionMode = IfxEray_TransmissionMode_continuous;
@@ -380,7 +450,7 @@ static void frd_fill_message_ram(FrdNode *n)
 }
 
 /* Program all controller registers + message buffers. Must run in CONFIG. */
-static int8_t s_setslot_rc[FRD_NODE_COUNT][4];
+static int8_t s_setslot_rc[FRD_NODE_COUNT][8];
 
 static int frd_apply(FrdNode *n)
 {
@@ -402,7 +472,7 @@ static int frd_apply(FrdNode *n)
         {
             int rc = frd_setslot(n, m->header[i], m->data[i], m->slotControl[i]);
             int ni = (int)(n - s_nodes);
-            if ((ni >= 0) && (ni < FRD_NODE_COUNT) && (i < 4U)) {
+            if ((ni >= 0) && (ni < FRD_NODE_COUNT) && (i < 8U)) {
                 s_setslot_rc[ni][i] = (int8_t)rc;
             }
             if (rc != 0) {
@@ -420,7 +490,8 @@ static int frd_apply(FrdNode *n)
     IfxEray_setClockSynchErrorHalt(sfr, c->succ1Config.clockSyncErrorHalt);
     IfxEray_setSymbolChannels(sfr, c->succ1Config.channelASymbolTransmitted,
                               c->succ1Config.channelBSymbolTransmitted);
-    IfxEray_setNodeChannels(sfr, TRUE, FALSE);
+    IfxEray_setNodeChannels(sfr, c->succ1Config.channelAConnectedNode,
+                            c->succ1Config.channelBConnectedNode);
     IfxEray_setListenTimeOuts(sfr, c->succ2Config.listenTimeOut, c->succ2Config.listenTimeOutNoise);
     IfxEray_setClockCorrectionCycles(sfr, c->succ3Config.clockCorrectionCyclesPassive,
                                      c->succ3Config.clockCorrectionCyclesHalt);
@@ -465,7 +536,8 @@ static int frd_apply(FrdNode *n)
     IfxEray_setExternalCorrectionValues(sfr, c->gtuConfig.gtu11Config.externalOffsetCorrection,
                                         c->gtuConfig.gtu11Config.externalRateCorrection);
 
-    /* Transceiver pins: FR0A on P02.x (ERAY0), FR1A on P14.x (ERAY1). */
+    /* Transceiver pins: FR0 on P02.x (ERAY0), FR1 on P14.x (ERAY1), A+B.
+     * The RX init also programs CUST1.RISA/RISB from the pinmap RxSel. */
     if (n == &s_nodes[FRD_NODE0]) {
         IfxEray_initRxPinWithPadLevel(&IfxEray0_RXDA2_P02_1_IN, IfxPort_InputMode_noPullDevice,
                                       IfxPort_PadDriver_cmosAutomotiveSpeed3);
@@ -473,12 +545,24 @@ static int frd_apply(FrdNode *n)
                           IfxPort_PadDriver_cmosAutomotiveSpeed3);
         IfxEray_initTxEnPin(&IfxEray0_TXENA_P02_4_OUT, IfxPort_OutputMode_pushPull,
                             IfxPort_PadDriver_cmosAutomotiveSpeed3);
+        IfxEray_initRxPinWithPadLevel(&IfxEray0_RXDB2_P02_3_IN, IfxPort_InputMode_noPullDevice,
+                                      IfxPort_PadDriver_cmosAutomotiveSpeed3);
+        IfxEray_initTxPin(&IfxEray0_TXDB_P02_2_OUT, IfxPort_OutputMode_pushPull,
+                          IfxPort_PadDriver_cmosAutomotiveSpeed3);
+        IfxEray_initTxEnPin(&IfxEray0_TXENB_P02_5_OUT, IfxPort_OutputMode_pushPull,
+                            IfxPort_PadDriver_cmosAutomotiveSpeed3);
     } else {
         IfxEray_initRxPinWithPadLevel(&IfxEray1_RXDA0_P14_8_IN, IfxPort_InputMode_noPullDevice,
                                       IfxPort_PadDriver_cmosAutomotiveSpeed3);
         IfxEray_initTxPin(&IfxEray1_TXDA_P14_10_OUT, IfxPort_OutputMode_pushPull,
                           IfxPort_PadDriver_cmosAutomotiveSpeed3);
         IfxEray_initTxEnPin(&IfxEray1_TXENA_P14_9_OUT, IfxPort_OutputMode_pushPull,
+                            IfxPort_PadDriver_cmosAutomotiveSpeed3);
+        IfxEray_initRxPinWithPadLevel(&IfxEray1_RXDB0_P14_7_IN, IfxPort_InputMode_noPullDevice,
+                                      IfxPort_PadDriver_cmosAutomotiveSpeed3);
+        IfxEray_initTxPin(&IfxEray1_TXDB_P14_5_OUT, IfxPort_OutputMode_pushPull,
+                          IfxPort_PadDriver_cmosAutomotiveSpeed3);
+        IfxEray_initTxEnPin(&IfxEray1_TXENB_P14_6_OUT, IfxPort_OutputMode_pushPull,
                             IfxPort_PadDriver_cmosAutomotiveSpeed3);
     }
     return 0;
@@ -488,26 +572,45 @@ static int frd_apply(FrdNode *n)
 /* Public API                                                         */
 /* ------------------------------------------------------------------ */
 
+static void frd_reset_stats(FrdNode *n)
+{
+    n->txSeq = 0;
+    memset(&n->lastRx, 0, sizeof(n->lastRx));
+    memset(n->lastRxCh, 0, sizeof(n->lastRxCh));
+    memset(n->lastRxBuf, 0, sizeof(n->lastRxBuf));
+    memset(&n->cnt, 0, sizeof(n->cnt));
+    memset(n->seenValid, 0, sizeof(n->seenValid));
+    memset(n->seenSlot, 0, sizeof(n->seenSlot));
+    memset(n->seenCycle, 0, sizeof(n->seenCycle));
+    memset(n->seenLen, 0, sizeof(n->seenLen));
+    memset(n->seenW0, 0, sizeof(n->seenW0));
+    memset(n->seenMbs, 0, sizeof(n->seenMbs));
+    memset(n->rxBufSeq, 0, sizeof(n->rxBufSeq));
+}
+
 void frd_prepare(void)
 {
     for (int i = 0; i < FRD_NODE_COUNT; i++) {
         FrdNode *n = &s_nodes[i];
-        if (n->prepared) {
-            continue;
+        if (!n->prepared) {
+            memset(n, 0, sizeof(*n));
+            n->keySlot = (i == FRD_NODE0) ? FRD_SLOT_NODE0 : FRD_SLOT_NODE1;
+            if (i == FRD_NODE0) {
+                IfxEray_Eray_initModuleConfig(&n->modCfg, &MODULE_ERAY0);
+            } else {
+                IfxEray_Eray_initModuleConfig(&n->modCfg, &MODULE_ERAY1);
+            }
+            IfxEray_Eray_initModule(&n->ctrl, &n->modCfg);
+            n->sfr = n->ctrl.eray;
+            n->prepared = 1;
+            n->dirty = 1;
         }
-        memset(n, 0, sizeof(*n));
-        n->keySlot = (i == FRD_NODE0) ? FRD_SLOT_NODE0 : FRD_SLOT_NODE1;
-        if (i == FRD_NODE0) {
-            IfxEray_Eray_initModuleConfig(&n->modCfg, &MODULE_ERAY0);
-        } else {
-            IfxEray_Eray_initModuleConfig(&n->modCfg, &MODULE_ERAY1);
+        if (n->dirty) {
+            IfxEray_Eray_Node_initConfig(&n->nodeCfg);
+            frd_fill_cluster(n);
+            frd_fill_message_ram(n);
+            n->dirty = 0;
         }
-        IfxEray_Eray_initModule(&n->ctrl, &n->modCfg);
-        n->sfr = n->ctrl.eray;
-        IfxEray_Eray_Node_initConfig(&n->nodeCfg);
-        frd_fill_cluster(n);
-        frd_fill_message_ram(n);
-        n->prepared = 1;
     }
 }
 
@@ -611,7 +714,7 @@ const FrdBootInfo *frd_boot_info(int node)
 
 int frd_setslot_rc(int node, int bufIdx)
 {
-    if ((node < 0) || (node >= FRD_NODE_COUNT) || (bufIdx < 0) || (bufIdx > 3)) {
+    if ((node < 0) || (node >= FRD_NODE_COUNT) || (bufIdx < 0) || (bufIdx > 7)) {
         return -99;
     }
     return (int)s_setslot_rc[node][bufIdx];
@@ -623,6 +726,24 @@ int frd_startup(int verbose)
     (void)verbose;
 
     frd_prepare();
+    for (int i = 0; i < FRD_NODE_COUNT; i++) {
+        frd_reset_stats(&s_nodes[i]);
+    }
+
+    /* Halt EVERY node first.  When re-configuring a running cluster (e.g.
+     * switching channel mode between selftest runs), the partner must be
+     * silent before the first node re-configures/wakes up: otherwise the
+     * still-running partner's frames collide with the wakeup/coldstart on
+     * the same channel and are counted as coding errors (TEST1.CERA/CERB). */
+    for (int i = 0; i < FRD_NODE_COUNT; i++) {
+        FrdNode *n = &s_nodes[i];
+        if (frd_poc(n) != (uint8_t)IfxEray_PocState_halt) {
+            IfxEray_clearAllFlags(n->sfr);
+            if (frd_issue(n, IfxEray_PocCommand_freeze) == 0) {
+                (void)frd_wait_poc(n, (uint8_t)IfxEray_PocState_halt, 300U);
+            }
+        }
+    }
 
     /* Phase A: bring each node to RUN (no NORMAL wait yet). */
     for (int i = 0; i < FRD_NODE_COUNT; i++) {
@@ -732,6 +853,7 @@ static uint32_t frd_reg(int node, uint32_t regSel)
     case 2: return s_nodes[node].sfr->MHDS.U;
     case 3: return s_nodes[node].sfr->ACS.U;
     case 4: return s_nodes[node].sfr->FSR.U;
+    case 5: return s_nodes[node].sfr->CUST1.U;
     default: return 0;
     }
 }
@@ -741,6 +863,7 @@ uint32_t frd_node_test1(int node) { return frd_reg(node, 1); }
 uint32_t frd_node_mhds(int node)  { return frd_reg(node, 2); }
 uint32_t frd_node_acs(int node)   { return frd_reg(node, 3); }
 uint32_t frd_node_fsr(int node)   { return frd_reg(node, 4); }
+uint32_t frd_node_cust1(int node) { return frd_reg(node, 5); }
 
 uint32_t frd_node_ndat(int node)
 {
@@ -818,7 +941,7 @@ int frd_tx_view(int node, uint8_t bufIdx, FrdTxView *out)
     uint32_t tmo;
 
     if ((node < 0) || (node >= FRD_NODE_COUNT) || (!s_nodes[node].prepared) || (out == NULL) ||
-        (bufIdx > 2U)) {
+        (bufIdx > 4U)) {
         return -1;
     }
     n = &s_nodes[node];
@@ -853,105 +976,161 @@ int frd_tx_view(int node, uint8_t bufIdx, FrdTxView *out)
     out->data1 = sfr->RDDS_1S[1].U;
     return 0;
 }
-/* Poll RX buffers 1/2 of one node; returns number of new valid frames.
+
+/* Poll RX buffers 1..4 of one node; returns number of new valid frames.
  * Deliberately NOT gated on NDAT (its clear semantics are unreliable for
  * polling): every poll VIEWs the buffers and counts only CONTENT CHANGES
- * (slot/cycle/length/first-word/MBS) so repeats are never double-counted. */
+ * (slot/cycle/length/first-word/MBS) so repeats are never double-counted.
+ *
+ * rev B: buffers 1..4 are per (slot, channel): buf1=slot11 A, buf2=slot11 B,
+ * buf3=slot12 A, buf4=slot12 B.  Each frame snapshot records MBS.VFRA/VFRB
+ * and MBS.RCIS plus the buffer's own channel, and error flags are accounted
+ * per channel (SEOA/CEOA/SVOA/TCIA vs SEOB/CEOB/SVOB/TCIB). */
 static int frd_poll_node(FrdNode *n)
 {
     int got = 0;
-    for (uint8_t buf = 1U; buf <= 2U; buf++) {
-        {
-            IfxEray_Eray_ReceiveControl rx;
-            IfxEray_Eray_ReceivedFrame frame;
-            Ifx_ERAY_MBS mbs;
-            uint8_t bi = (uint8_t)(buf - 1U);
-            uint16_t nbytes;
-            uint8_t changed;
+    for (uint8_t buf = 1U; buf <= FRD_RX_BUF_COUNT; buf++) {
+        IfxEray_Eray_ReceiveControl rx;
+        IfxEray_Eray_ReceivedFrame frame;
+        Ifx_ERAY_MBS mbs;
+        uint8_t bi = (uint8_t)(buf - 1U);
+        uint8_t ch = (uint8_t)(bi & 1U);       /* 0=A, 1=B */
+        uint16_t nbytes;
+        uint8_t changed;
+        uint8_t expectedValid;
 
-            rx.headerReceived = TRUE;
-            rx.dataReceived = TRUE;
-            rx.receiveRequested = TRUE;
-            rx.swapRequested = TRUE;
-            rx.bufferIndex = buf;
-            IfxEray_Eray_receiveFrame(&n->ctrl, &rx);
-            /* Wait out the VIEW swap or the frame read is stale. */
-            {
-                uint32_t tmo = g_TickCount_1ms;
-                while (IfxEray_getOutputBufferBusyShadowStatus(n->sfr) == TRUE) {
-                    if ((g_TickCount_1ms - tmo) >= 100U) {
-                        break;
-                    }
+        rx.headerReceived = TRUE;
+        rx.dataReceived = TRUE;
+        rx.receiveRequested = TRUE;
+        rx.swapRequested = TRUE;
+        rx.bufferIndex = buf;
+        IfxEray_Eray_receiveFrame(&n->ctrl, &rx);
+        /* Wait out the VIEW swap or the frame read is stale. */
+        {
+            uint32_t tmo = g_TickCount_1ms;
+            while (IfxEray_getOutputBufferBusyShadowStatus(n->sfr) == TRUE) {
+                if ((g_TickCount_1ms - tmo) >= 100U) {
+                    break;
                 }
             }
-            memset(&frame, 0, sizeof(frame));
-            IfxEray_Eray_readFrame(&n->ctrl, &frame, 64U);
-            mbs.U = n->sfr->MBS.U;
-            n->cnt.lastMbs = mbs.U;
+        }
+        memset(&frame, 0, sizeof(frame));
+        IfxEray_Eray_readFrame(&n->ctrl, &frame, 64U);
+        mbs.U = n->sfr->MBS.U;
+        n->cnt.lastMbs = mbs.U;
 
-            if (mbs.B.VFRA == 0U) {
-                continue;
-            }
-            nbytes = (uint16_t)frame.header.payloadLength * 2U;
-            if (nbytes > FRD_PAYLOAD_BYTES) {
-                nbytes = FRD_PAYLOAD_BYTES;
-            }
-            /* Change detection against the per-buffer snapshot. */
-            changed = (uint8_t)((n->seenValid[bi] == 0U) ||
-                                (n->seenSlot[bi] != frame.header.frameId) ||
-                                (n->seenCycle[bi] != frame.header.cycleNumber) ||
-                                (n->seenLen[bi] != (uint8_t)nbytes) ||
-                                (n->seenW0[bi] != frame.data[0]) ||
-                                (n->seenMbs[bi] != mbs.U));
-            n->seenValid[bi] = 1U;
-            n->seenSlot[bi] = frame.header.frameId;
-            n->seenCycle[bi] = frame.header.cycleNumber;
-            n->seenLen[bi] = (uint8_t)nbytes;
-            n->seenW0[bi] = frame.data[0];
-            n->seenMbs[bi] = mbs.U;
-            if (!changed) {
-                continue;
-            }
-            /* NOTE: the MBS error bits are recorded for stats. MLST (message
-             * lost = overwritten before host read) is BENIGN for content
-             * checks and must NOT skip the frame; only true line errors
-             * (SEOA/CEOA/SVOA/TCIA) reject. NFI alone decides null/data.
-             * The physical layer is verified clean (CERA/CERB stay 0). */
-            if ((mbs.B.SEOA != 0U) || (mbs.B.CEOA != 0U) || (mbs.B.SVOA != 0U) ||
-                (mbs.B.TCIA != 0U)) {
+        /* Buffer filters a single channel: VFRA expected for A, VFRB for B. */
+        expectedValid = (ch == FRD_CH_A) ? mbs.B.VFRA : mbs.B.VFRB;
+        if ((mbs.B.VFRA == 0U) && (mbs.B.VFRB == 0U)) {
+            continue;
+        }
+        nbytes = (uint16_t)frame.header.payloadLength * 2U;
+        if (nbytes > FRD_PAYLOAD_BYTES) {
+            nbytes = FRD_PAYLOAD_BYTES;
+        }
+        /* Change detection against the per-buffer snapshot. */
+        changed = (uint8_t)((n->seenValid[bi] == 0U) ||
+                            (n->seenSlot[bi] != frame.header.frameId) ||
+                            (n->seenCycle[bi] != frame.header.cycleNumber) ||
+                            (n->seenLen[bi] != (uint8_t)nbytes) ||
+                            (n->seenW0[bi] != frame.data[0]) ||
+                            (n->seenMbs[bi] != mbs.U));
+        n->seenValid[bi] = 1U;
+        n->seenSlot[bi] = frame.header.frameId;
+        n->seenCycle[bi] = frame.header.cycleNumber;
+        n->seenLen[bi] = (uint8_t)nbytes;
+        n->seenW0[bi] = frame.data[0];
+        n->seenMbs[bi] = mbs.U;
+        if (!changed) {
+            continue;
+        }
+        /* Channel status sanity: the buffer only filters one channel, so the
+         * other channel's valid-frame bit must stay 0 and RCIS must match.
+         * Hardware observation on TC397 rev B: MBS.RCIS reads 1 for a frame
+         * received on channel A and 0 for channel B (vSS!Channel polarity). */
+        if ((expectedValid == 0U) ||
+            ((ch == FRD_CH_A) && ((mbs.B.VFRB != 0U) || (mbs.B.RCIS != 1U))) ||
+            ((ch == FRD_CH_B) && ((mbs.B.VFRA != 0U) || (mbs.B.RCIS != 0U)))) {
+            n->cnt.rxChMismatch++;
+            if (expectedValid == 0U) {
+                if (ch == FRD_CH_A) {
+                    n->cnt.rxErrA++;
+                } else {
+                    n->cnt.rxErrB++;
+                }
                 n->cnt.rxErr++;
-                n->cnt.lastRejMbs = mbs.U;
-                n->cnt.lastRejSlot = frame.header.frameId;
-                n->cnt.lastRejPayloadWords = frame.header.payloadLength;
-                n->cnt.lastRejData0 = frame.data[0];
                 continue;
             }
-            /* MLST (overwritten before host read) is benign: current content
-             * is still the latest frame, keep processing it. Record it for
-             * stats like true errors (without rejecting). */
-            if (mbs.B.MLST != 0U) {
-                n->cnt.lastRejMbs = mbs.U;
-                n->cnt.lastRejSlot = frame.header.frameId;
-                n->cnt.lastRejPayloadWords = frame.header.payloadLength;
-                n->cnt.lastRejData0 = frame.data[0];
+        }
+        /* NOTE: the MBS error bits are recorded for stats. MLST (message
+         * lost = overwritten before host read) is BENIGN for content
+         * checks and must NOT skip the frame; only true line errors
+         * (SEOA/CEOA/SVOA/TCIA on A, SEOB/CEOB/SVOB/TCIB on B) reject.
+         * The physical layer is verified clean (CERA/CERB stay 0). */
+        if ((ch == FRD_CH_A) &&
+            ((mbs.B.SEOA != 0U) || (mbs.B.CEOA != 0U) || (mbs.B.SVOA != 0U) || (mbs.B.TCIA != 0U))) {
+            n->cnt.rxErr++;
+            n->cnt.rxErrA++;
+            n->cnt.lastRejMbs = mbs.U;
+            n->cnt.lastRejSlot = frame.header.frameId;
+            n->cnt.lastRejPayloadWords = frame.header.payloadLength;
+            n->cnt.lastRejData0 = frame.data[0];
+            continue;
+        }
+        if ((ch == FRD_CH_B) &&
+            ((mbs.B.SEOB != 0U) || (mbs.B.CEOB != 0U) || (mbs.B.SVOB != 0U) || (mbs.B.TCIB != 0U))) {
+            n->cnt.rxErr++;
+            n->cnt.rxErrB++;
+            n->cnt.lastRejMbs = mbs.U;
+            n->cnt.lastRejSlot = frame.header.frameId;
+            n->cnt.lastRejPayloadWords = frame.header.payloadLength;
+            n->cnt.lastRejData0 = frame.data[0];
+            continue;
+        }
+        /* MLST (overwritten before host read) is benign: current content
+         * is still the latest frame, keep processing it. Record it for
+         * stats like true errors (without rejecting). */
+        if (mbs.B.MLST != 0U) {
+            n->cnt.lastRejMbs = mbs.U;
+            n->cnt.lastRejSlot = frame.header.frameId;
+            n->cnt.lastRejPayloadWords = frame.header.payloadLength;
+            n->cnt.lastRejData0 = frame.data[0];
+        }
+        /* NFI polarity (iLLD doc): nullFrameIndicator==1 means a DATA
+         * frame was received, ==0 means NULL. (MBS.NFIS has the
+         * opposite sense: 1=NULL.) */
+        if (frame.header.nullFrameIndicator == 0U) {
+            n->cnt.rxNull++;
+            if (ch == FRD_CH_A) {
+                n->cnt.rxNullA++;
+            } else {
+                n->cnt.rxNullB++;
             }
-            /* NFI polarity (iLLD doc): nullFrameIndicator==1 means a DATA
-             * frame was received, ==0 means NULL. (MBS.NFIS has the
-             * opposite sense: 1=NULL.) */
-            if (frame.header.nullFrameIndicator == 0U) {
-                n->cnt.rxNull++;
-                continue;
+            continue;
+        }
+        {
+            FrdRxFrame *dst = &n->lastRxBuf[bi];
+            n->rxBufSeq[bi]++;
+            dst->valid = 1;
+            dst->channel = ch;
+            dst->channelA = (uint8_t)(mbs.B.VFRA ? 1U : 0U);
+            dst->channelB = (uint8_t)(mbs.B.VFRB ? 1U : 0U);
+            dst->rcis = (uint8_t)(mbs.B.RCIS ? 1U : 0U);
+            dst->slot = frame.header.frameId;
+            dst->cycle = frame.header.cycleNumber;
+            dst->payloadLen = (uint8_t)nbytes;
+            memcpy(dst->payload, (const void *)frame.data, nbytes);
+            dst->mbs = mbs.U;
+            dst->seq = n->rxBufSeq[bi];
+            n->lastRx = *dst;
+            n->lastRxCh[ch] = *dst;
+            n->cnt.rxOk++;
+            if (ch == FRD_CH_A) {
+                n->cnt.rxOkA++;
+            } else {
+                n->cnt.rxOkB++;
             }
-            {
-                n->lastRx.valid = 1;
-                n->lastRx.slot = frame.header.frameId;
-                n->lastRx.cycle = frame.header.cycleNumber;
-                n->lastRx.payloadLen = (uint8_t)nbytes;
-                memcpy(n->lastRx.payload, (const void *)frame.data, nbytes);
-                n->lastRx.mbs = mbs.U;
-                n->cnt.rxOk++;
-                got++;
-            }
+            got++;
         }
     }
     {
@@ -984,6 +1163,29 @@ int frd_last_rx(int node, FrdRxFrame *out)
     }
     memcpy(out, &s_nodes[node].lastRx, sizeof(*out));
     return (s_nodes[node].lastRx.valid != 0U) ? 0 : -2;
+}
+
+int frd_last_rx_ch(int node, uint8_t ch, FrdRxFrame *out)
+{
+    if ((node < 0) || (node >= FRD_NODE_COUNT) || (out == NULL) || (ch > FRD_CH_B)) {
+        return -1;
+    }
+    memcpy(out, &s_nodes[node].lastRxCh[ch], sizeof(*out));
+    return (s_nodes[node].lastRxCh[ch].valid != 0U) ? 0 : -2;
+}
+
+int frd_rx_frame(int node, uint16_t slot, uint8_t ch, FrdRxFrame *out)
+{
+    int buf;
+    if ((node < 0) || (node >= FRD_NODE_COUNT) || (out == NULL)) {
+        return -1;
+    }
+    buf = frd_rx_buf_index(slot, ch);
+    if (buf < 1) {
+        return -1;
+    }
+    memcpy(out, &s_nodes[node].lastRxBuf[buf - 1], sizeof(*out));
+    return (s_nodes[node].lastRxBuf[buf - 1].valid != 0U) ? 0 : -2;
 }
 
 const FrdCounters *frd_counters(int node)

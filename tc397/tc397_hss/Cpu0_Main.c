@@ -129,17 +129,17 @@ void core0_main(void)
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg7, &cnt7, TIME_INFINITE);
     }
 
-    /* HSS0 control pins were fly-wired from P40 to real GPOs (2026-11-27):
-     * IN0=P34.3 DEN=P34.4 DSEL=P33.14 IN1=P33.15 -> push-pull outputs, low.
-     * HSS1 stays on P40.4..7 (input-only balls): monitor as inputs. */
+    /* Rev B: U30 (HSS0/HSS1) = P34.3/34.4/33.14/33.15, U31 (HSS2/HSS3) =
+     * P33.2/33.3/32.4/23.0.  All eight control pins are push-pull outputs,
+     * preloaded low before enabling the output drivers. */
     {
-        const char *msg8 = "HSS init (HSS0 P34.3/34.4/33.14/33.15 outputs, HSS1 P40 inputs)...\r\n";
+        const char *msg8 = "HSS init (rev B: U30 P34.3/34.4/33.14/33.15, U31 P33.2/33.3/32.4/23.0 outputs)...\r\n";
         Ifx_SizeT cnt8 = strlen(msg8);
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg8, &cnt8, TIME_INFINITE);
     }
     Hss_Init();
     {
-        const char *msg9 = "HSS ready (HSS0 fly-wire GPO, HSS1 monitor-only, try 'hss')\r\n";
+        const char *msg9 = "HSS ready (HSS0..HSS3 = U30/U31 all GPO, try 'hss')\r\n";
         Ifx_SizeT cnt9 = strlen(msg9);
         IfxAsclin_Asc_write(&g_asc, (uint8_t*)msg9, &cnt9, TIME_INFINITE);
     }

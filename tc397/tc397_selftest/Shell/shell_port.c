@@ -13,6 +13,7 @@
 #include "IfxScu_reg.h"
 #include "IfxPms_reg.h"
 #include "Configuration.h"
+#include "board.h"
 
 /* TASKING has no GCC extended asm; use iLLD __dsync() instead (both toolchains). */
 #if defined(__TASKING__)
@@ -153,10 +154,12 @@ static int cmd_version(int argc, char *argv[])
 {
     (void)argc; (void)argv;
     Shell *shell = shellGetCurrent();
+    uint32 chipId = SCU_CHIPID.U;
     shellPrint(shell, "\r\nTC397 Letter-Shell Firmware\r\n");
     shellPrint(shell, "Version : %d.%d.%d\r\n", FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH);
     shellPrint(shell, "Build   : %s %s\r\n", __DATE__, __TIME__);
-    shellPrint(shell, "Board   : TC397XX 292pin (ASCLIN0 P14.0/14.1 921600, RGMII YT8011AN)\r\n");
+    shellPrint(shell, "Board   : TC397XX 292pin %s (%s) (ASCLIN0 P14.0/14.1 921600, RGMII YT8011AN)\r\n",
+               Board_RevName(chipId), Board_PartName(chipId));
     return 0;
 }
 
@@ -166,7 +169,10 @@ static int cmd_mcu(int argc, char *argv[])
     Shell *shell = shellGetCurrent();
     uint32 chipId = SCU_CHIPID.U;
     shellPrint(shell, "\r\n=== MCU Info ===\r\n");
-    shellPrint(shell, "ChipID  : 0x%08lX (CHREV=0x%02lX)\r\n", (unsigned long)chipId, (unsigned long)SCU_CHIPID.B.CHREV);
+    shellPrint(shell, "ChipID  : 0x%08lX (CHREV=0x%02lX, base 0x%08lX)\r\n",
+               (unsigned long)chipId, (unsigned long)SCU_CHIPID.B.CHREV,
+               (unsigned long)BOARD_CHIPID_KEY(chipId));
+    shellPrint(shell, "Board   : %s (%s)\r\n", Board_RevName(chipId), Board_PartName(chipId));
     shellPrint(shell, "SCU_ID  : 0x%08lX\r\n", (unsigned long)SCU_ID.U);
     shellPrint(shell, "RSTSTAT : 0x%08lX RSTCON: 0x%08lX\r\n", (unsigned long)SCU_RSTSTAT.U, (unsigned long)SCU_RSTCON.U);
     shellPrint(shell, "STM Freq: %lu Hz\r\n", (unsigned long)IfxStm_getFrequency(&MODULE_STM0));
@@ -180,7 +186,8 @@ static int cmd_uid(int argc, char *argv[])
 {
     (void)argc; (void)argv;
     Shell *shell = shellGetCurrent();
-    shellPrint(shell, "UID/ChipID: 0x%08lX\r\n", (unsigned long)SCU_CHIPID.U);
+    shellPrint(shell, "UID/ChipID: 0x%08lX (%s)\r\n", (unsigned long)SCU_CHIPID.U,
+               Board_RevName(SCU_CHIPID.U));
     shellPrint(shell, "SCU_ID  : 0x%08lX\r\n", (unsigned long)SCU_ID.U);
     shellPrint(shell, "PMS DTSSTAT: 0x%04X\r\n", (unsigned)IfxDts_getTemperatureValue());
     return 0;
@@ -718,6 +725,8 @@ static int cmd_selftest(int argc, char *argv[])
             Selftest_Run(shell, 1);
             return 0;
         }
+        Selftest_RunOne(shell, argv[1], 1);
+        return 0;
     }
     Selftest_Run(shell, (argc >= 2) ? 1 : 0);
     return 0;
