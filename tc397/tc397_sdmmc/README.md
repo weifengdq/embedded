@@ -1439,3 +1439,16 @@ FAT32 cluster=64 sectors、free≈29806 MiB；GCC 与 TASKING 均 0 error。
   源码保留原版权头；`mmc_sdmmc.c/diskio.c` 另含 Infineon BSL 头 + 改编注记）
 * Letter-Shell：MIT
 * 其余移植代码内部许可
+
+---
+
+## 16 2026-12-17 TF 卡写超时 / 恢复 / 容量修复（与 tc397_selftest 同步）
+
+同 `tc397_selftest` 第 17 节：rev B 板 + 64GB 卡的间歇写失败、失败后卡死、容量偶发 49152 MiB 的根因与修复已同步到本工程（`Libraries/FatFS/mmc_sdmmc.c/.h`、`Shell/shell_sd.c`）：
+
+* **写超时**：`IfxSdmmc_Sd_multiBlockAdma2Transfer()` 固定 1e5 次轮询（Release 下约 2~5 ms）被 64GB 卡 GC 停顿打穿 → 改用自实现 ADMA2 传输（STM 1000 ms 超时 + EISTR/ADMA 全错误位检查，完成清 NISTR）。
+* **恢复**：raw `CMD12`（`CMD_TYPE=abort`）绕过 iLLD `sendCommand()` 在 `CMD_INHIBIT_DAT=1` 时的忙等；`SW_RST_ALL` 等自清后再配 host 并校验；initCard 前给 400 kHz 时钟 5 ms 稳定（否则 CMD8 超时被误判 badResponse）；恢复最多 3 轮；`disk_status` 要求卡 `CURRENT_STATE==TRAN`；失败时清 `g_Sdmmc_Inited` 回退全量 init。
+* **容量**：优先从 GPT（`BackupLBA+1`）/MBR/BPB 读取（无越界读），本卡得 124735488 扇区 = 60906 MiB；`sd cap probe` 的读探测保留并加固（探测时短数据超时 `TOUT_CNT=4`、失败先恢复再重试、2 轮确认才判卡尾；恢复失败不污染二分）。运行时不再发 CMD9/R2（本 IP 不锁存 R2 且会破坏下一条数据命令）。
+* **shell**：`sd recover` 改调 `Sdmmc_Recover()`；`sd info`/`sd cap` 显示来源 `GPT/MBR/BPB` 或 `read probe`。
+
+2026-12-17 上板冒烟（第二块 rev B 板，GCC Debug `build/gcc` 烧录，测完已恢复 selftest Release hex）：`sd init` 容量 124735488/60906 MiB（source GPT/MBR/BPB）、FAT32；`sd cap probe` 124735488（34 次 CMD17，约 0.82 s）；`sd bench 4` 写 3292 KB/s / 读 10529 KB/s VERIFY-OK；`sd raw r 124735488 1` 后 `sd st` state=4 (TRAN)、`sd init` 再 OK；`sd exp r 124735488` 后 `sd recover` 返回 0、`sd st` TRAN、`sd bench 4` 写 3343 / 读 12190 KB/s VERIFY-OK；`sd free` 正常。日志 `temp/cur_sdmmc_test.log`。

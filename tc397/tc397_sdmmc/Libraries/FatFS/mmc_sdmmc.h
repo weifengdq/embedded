@@ -48,6 +48,10 @@ UINT   Sdmmc_GetLastProbeCount(void);
 /** \brief Re-run card identification with the current host settings. 0 = ok. */
 sint32 Sdmmc_ReInitCard(void);
 
+/** \brief Abort a stuck data phase, reset the host and re-identify the card.
+ *  Used by `sd recover` and internal failure recovery. 0 = ok. */
+sint32 Sdmmc_Recover(void);
+
 /** \brief Set HOST_CTRL2.HOST_VER4_ENABLE and re-identify the card. 0 = ok. */
 sint32 Sdmmc_SetHostVer4(boolean enable);
 

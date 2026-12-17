@@ -19,9 +19,11 @@
 #include "Sdmmc/Sd/IfxSdmmc_Sd.h"
 #include "_PinMap/IfxSdmmc_PinMap.h"
 #include "Cpu/Std/IfxCpu.h"
+#include "IfxStm.h"         /* STM0 for time-based SD transfer timeouts */
 #include "UART_Logging.h"   /* g_asc / IfxAsclin_Asc_write for the transfer trace */
 #include "ff.h"         /* integer types + config (must precede diskio.h) */
 #include "diskio.h"     /* FatFs lower layer API (R0.16) */
+
 
 /* Board wiring (SDMMC0, 4-bit SD) */
 #define SDCARD_CLK_PIN      IfxSdmmc0_CLK_P15_1_OUT
@@ -30,44 +32,6 @@
 #define SDCARD_DAT1_PIN     IfxSdmmc0_DAT1_P20_8_INOUT
 #define SDCARD_DAT2_PIN     IfxSdmmc0_DAT2_P20_10_INOUT
 #define SDCARD_DAT3_PIN     IfxSdmmc0_DAT3_P20_11_INOUT
-
-/* SD R2 response (CSD) field helpers */
-#define MMC_RSP_BITS_DECL static inline uint32 MMC_RSP_BITS(uint32 *src, int start, int len)
-MMC_RSP_BITS_DECL
-{
-    uint32 mask = (len % 32 == 0) ? 0xffffffffU : 0xffffffffU >> (32 - (len % 32));
-    uint32 word = (uint32)(start / 32);
-    uint32 shift = (uint32)(start % 32);
-    uint32 right = src[word] >> shift;
-    uint32 left = (len + (int)shift <= 32) ? 0 : src[word + 1] << ((32 - shift) % 32);
-    return (left | right) & mask;
-}
-
-#define SD_CSD_CSDVER(resp)             MMC_RSP_BITS((resp), 126, 2)
-#define SD_CSD_CSDVER_1_0               0
-#define SD_CSD_CSDVER_2_0               1
-#define SD_CSD_SPEED(resp)              MMC_RSP_BITS((resp), 96, 8)
-#define SD_CSD_SPEED_25_MHZ             0x32
-#define SD_CSD_SPEED_50_MHZ             0x5a
-#define SD_CSD_CCC(resp)                MMC_RSP_BITS((resp), 84, 12)
-#define SD_CSD_READ_BL_LEN(resp)        MMC_RSP_BITS((resp), 80, 4)
-#define SD_CSD_C_SIZE(resp)             MMC_RSP_BITS((resp), 62, 12)
-#define SD_CSD_CAPACITY(resp)           ((SD_CSD_C_SIZE((resp))+1) << \
-        (SD_CSD_C_SIZE_MULT((resp))+2))
-#define SD_CSD_V2_C_SIZE(resp)          MMC_RSP_BITS((resp), 48, 22)
-#define SD_CSD_V2_CAPACITY(resp)        ((SD_CSD_V2_C_SIZE((resp))+1) << 10)
-#define SD_CSD_V2_BL_LEN                0x9     /* 512 */
-#define SD_CSD_C_SIZE_MULT(resp)        MMC_RSP_BITS((resp), 47, 3)
-
-typedef struct
-{
-    int    csd_ver;             /*!< CSD structure format */
-    DWORD  capacity;            /*!< total number of sectors */
-    int    sector_size;         /*!< sector size in bytes */
-    int    read_block_len;      /*!< block length for reads */
-    int    card_command_class;  /*!< Card Command Class for SD */
-    int    tr_speed;            /*!< Max transfer speed */
-} sdmmc_csd_t;
 
 typedef struct
 {
@@ -79,15 +43,16 @@ static boolean g_Sdmmc_Inited = FALSE;
 /* card configuration kept from the last disk_initialize, so the card can be
    re-identified after changing structural host settings (HOST_CTRL2 mode bits). */
 static IfxSdmmc_Sd_CardConfig s_cardCfg;
-/* Capacity (sectors) cached at init: avoids re-issuing CMD9 (R2) on the data
-   path. The 128GB SDXC + this SDMMC combo deterministically fails the first
-   data WRITE after an R2 response (reads are unaffected and "prime" it), so
-   runtime CMD9s are eliminated; capacity cannot change while powered. */
+/* Capacity (sectors) cached at init.  CMD9/R2 is never issued at runtime:
+   this IP does not latch R2 and an R2 command breaks the next data command,
+   so the capacity comes from the partition table/BPB or from the read-only
+   LBA probe; capacity cannot change while powered. */
 static DWORD s_cachedSectors = 0;
 static boolean s_cachedValid = FALSE;
-/* Where the accepted capacity came from: 0 = CMD9/CSD, 1 = read probe. */
+/* Where the accepted capacity came from: 0 = CMD9/CSD (unused on this IP),
+   1 = read probe, 2 = GPT/MBR/BPB. */
 static int s_capSource = -1;
-/* CSD version of the cached capacity (-1 when it came from the probe). */
+/* CSD version of the cached capacity (-1 when not from a CSD). */
 static int s_cachedCsdVer = -1;
 
 /* Forward declaration: defined next to disk_initialize_sdmmc(), used by
@@ -137,9 +102,40 @@ static void sdmmc_trace(const char *tag, uint32 v1, uint32 v2)
     IfxAsclin_Asc_write(&g_asc, (uint8_t *)buf, &n, TIME_INFINITE);
 }
 
+/*-----------------------------------------------------------------------*/
+/* Monotonic millisecond clock (STM0) + SD transfer timeout              */
+/*-----------------------------------------------------------------------*/
+/* The iLLD ADMA2 transfer helper (IfxSdmmc_Sd_multiBlockAdma2Transfer)
+ * polls transferComplete for a fixed 100000 loop iterations (~15 ms in a
+ * Debug build, even fewer instructions in Release) and only looks at the
+ * ADMA error flag.  The rev B 64 GB TF card regularly stalls a write for
+ * longer than that while it runs internal garbage collection (observed:
+ * 8 KB writes at a ~3.3 MB/s average still fail after 88 KB..4 MB), and
+ * such a timeout leaves the card mid-transfer.  The transfers therefore
+ * use an own implementation with a real, generous timeout and full error
+ * flag checking. */
+#define SDMMC_XFER_TIMEOUT_MS   1000U   /* per ADMA2 command; GC stalls are << 1 s */
+#define SDMMC_ERR_ALL_MASK      0x1FFFU /* EISTR[12:0]: CMD/DATA/AUTO_CMD/ADMA errors */
+
+static uint32 sdmmc_stm_ms(void)
+{
+    uint32 hz = (uint32)IfxStm_getFrequency(&MODULE_STM0);
+    uint32 div = (hz == 0U) ? 100000U : (hz / 1000U);
+
+    return (uint32)IfxStm_getLower(&MODULE_STM0) / div;
+}
+
+/** \brief Busy-wait for \p ms milliseconds (STM0 based, no libc). */
+static void sdmmc_delay_ms(uint32 ms)
+{
+    uint32 t0 = sdmmc_stm_ms();
+
+    while ((uint32)(sdmmc_stm_ms() - t0) < ms) { }
+}
+
 /* Capacity helpers (defined after sdmmc_transfer(), forward declared for
  * Sdmmc_GetCapacitySectors()/disk_ioctl() above them). */
-static boolean sdmmc_csd_plausible(const sdmmc_csd_t *csd);
+static boolean sdmmc_cap_from_table(DWORD *outSectors);
 sint32 Sdmmc_ProbeCapacitySectors(DWORD *sectors, UINT *outProbes);
 
 /* Data-path priming (defined after sdmmc_adma2_transfer_once(), called at the
@@ -269,55 +265,6 @@ static boolean sdmmc_build_adma2_descr(uint32 *data, UINT count)
     return TRUE;
 }
 
-static sint32 sdmmc_decode_csd(IfxSdmmc_Response *response, sdmmc_csd_t *out_csd)
-{
-    /* ---------------------------------------------------------------------
-     * FIX (2026-09-21, round 7): the word array passed to MMC_RSP_BITS() must
-     * start at resp01, NOT at the IfxSdmmc_Response structure.
-     *
-     * MMC_RSP_BITS(src, start, len) numbers the 128-bit R2 response from LSB:
-     *   src[0] = bits[ 31: 0] = RESP01, src[1] = bits[ 63: 32] = RESP23,
-     *   src[2] = bits[ 95: 64] = RESP45, src[3] = bits[127: 96] = RESP67.
-     * IfxSdmmc_Response is { cardStatus; resp01; resp23; resp45; resp67; }, so
-     * passing the structure itself shifted every field by 32 bits:
-     *   CSD_STRUCTURE (bits 127:126) was read out of RESP45  -> always 0 (v1)
-     *   C_SIZE        (bits  73: 62) was read out of RESP23/RESP01 -> garbage
-     * hence the bogus "Capacity: 1024 sectors, CSD v1" for a 32 GB SDHC card.
-     * With the correct base pointer the caller now sees the real capacity
-     * (SDHC/SDXC: (C_SIZE+1) << 10 sectors = 62,499,840 for this 32 GB card).
-     * ------------------------------------------------------------------- */
-    uint32 *r = &response->resp01;
-
-    out_csd->csd_ver = (int)SD_CSD_CSDVER(r);
-    switch (out_csd->csd_ver)
-    {
-        case SD_CSD_CSDVER_2_0:
-            out_csd->capacity = (DWORD)SD_CSD_V2_CAPACITY(r);
-            out_csd->read_block_len = SD_CSD_V2_BL_LEN;
-            break;
-        case SD_CSD_CSDVER_1_0:
-            out_csd->capacity = (DWORD)SD_CSD_CAPACITY(r);
-            out_csd->read_block_len = (int)SD_CSD_READ_BL_LEN(r);
-            break;
-        default:
-            return -1;
-    }
-    out_csd->card_command_class = (int)SD_CSD_CCC(r);
-    {
-        int read_bl_size = 1 << out_csd->read_block_len;
-        out_csd->sector_size = (read_bl_size < 512) ? read_bl_size : 512;
-        if (out_csd->sector_size < read_bl_size)
-        {
-            out_csd->capacity *= (DWORD)(read_bl_size / out_csd->sector_size);
-        }
-    }
-    {
-        int speed = (int)SD_CSD_SPEED(r);
-        out_csd->tr_speed = (speed == SD_CSD_SPEED_50_MHZ) ? 50000000 : 25000000;
-    }
-    return 0;
-}
-
 static sint32 sdmmc_send_cmd_send_status(IfxSdmmc_Sd *sd, IfxSdmmc_CardStatus *out_status)
 {
     IfxSdmmc_Status   status = IfxSdmmc_Status_success;
@@ -332,25 +279,6 @@ static sint32 sdmmc_send_cmd_send_status(IfxSdmmc_Sd *sd, IfxSdmmc_CardStatus *o
     if ((status == IfxSdmmc_Status_success) && (out_status != NULL))
     {
         *out_status = response.cardStatus;
-    }
-
-    return (sint32)status;
-}
-
-static sint32 sdmmc_send_cmd_send_csd(IfxSdmmc_Sd *sd, sdmmc_csd_t *csd)
-{
-    IfxSdmmc_Status   status = IfxSdmmc_Status_success;
-    IfxSdmmc_Response response;
-    uint32            argument = 0;
-
-    (void)sd;
-    argument |= (uint32)(g_Sdmmc_Mmc.sd.cardInfo.rca << 16);
-    status = IfxSdmmc_sendCommand(g_Sdmmc_Mmc.sd.sdmmcSFR, IfxSdmmc_Command_sendCSD,
-                                  argument, IfxSdmmc_ResponseType_r2, &response);
-
-    if ((status == IfxSdmmc_Status_success) && (csd != NULL))
-    {
-        sdmmc_decode_csd(&response, csd);
     }
 
     return (sint32)status;
@@ -392,12 +320,19 @@ sint32 Sdmmc_SetHostVer4(boolean enable)
     return Sdmmc_ReInitCard();
 }
 
-/** \brief Capacity in 512B sectors. CSD first (when this IP delivers it),
- *  read-probe fallback otherwise - see Sdmmc_ProbeCapacitySectors().
+/** \brief Capacity in 512B sectors: partition table / BPB first, then the
+ *  read probe fallback (Sdmmc_ProbeCapacitySectors()).
+ *
+ *  CMD9/CSD is deliberately NOT issued here: this SDMMC IP does not latch
+ *  136-bit R2 responses (so the CSD is unusable anyway), and an R2 command
+ *  right before the next data command leaves the controller/card in a state
+ *  where that command is rejected with R1=ILLEGAL_COMMAND (observed on the
+ *  rev B 64 GB card: the first CMD18 after CMD9 failed with R1 0x00400900,
+ *  which then cascaded into a failed recovery).  The shell command "sd csd"
+ *  remains available as a manual diagnostic only.
  *  Returns 0 on success, -1 on error. */
 sint32 Sdmmc_GetCapacitySectors(DWORD *sectors, int *csdVer)
 {
-    sdmmc_csd_t csd;
     if (!g_Sdmmc_Inited || (sectors == NULL))
     {
         return -1;
@@ -411,26 +346,27 @@ sint32 Sdmmc_GetCapacitySectors(DWORD *sectors, int *csdVer)
         }
         return 0;
     }
-    if ((sdmmc_send_cmd_send_csd(&g_Sdmmc_Mmc.sd, &csd) == (sint32)IfxSdmmc_Status_success)
-        && sdmmc_csd_plausible(&csd))
     {
-        s_cachedSectors = (DWORD)csd.capacity;
-        s_cachedCsdVer  = csd.csd_ver;
-        s_cachedValid   = TRUE;
-        s_capSource     = 0;
-        *sectors = s_cachedSectors;
-        if (csdVer != NULL)
+        DWORD cap = 0UL;
+        if (sdmmc_cap_from_table(&cap))
         {
-            *csdVer = s_cachedCsdVer;
+            s_cachedSectors = cap;
+            s_cachedCsdVer  = -1;
+            s_cachedValid   = TRUE;
+            s_capSource     = 2;
+            *sectors = cap;
+            if (csdVer != NULL)
+            {
+                *csdVer = -1;
+            }
+            return 0;
         }
-        return 0;
     }
-    /* Probe (also caches the result, so this costs ~1.5 s only once). */
     if (Sdmmc_ProbeCapacitySectors(sectors, NULL) != 0)
     {
         return -1;
     }
-    s_cachedCsdVer = -1;    /* not from the CSD: probed */
+    s_cachedCsdVer = -1;    /* CSD is not readable on this IP: always probed */
     if (csdVer != NULL)
     {
         *csdVer = -1;
@@ -482,56 +418,125 @@ static void sdmmc_clear_sticky(Ifx_SDMMC *sdmmcSFR)
     IfxSdmmc_clearNormalInterruptAll(sdmmcSFR, 0xFFFFU);
 }
 
-/** \brief Recover the controller after a failed data transfer.
+/** \brief Send CMD12 as an abort command directly through the CMD register.
  *
- * A failed ADMA2 transfer leaves the controller in a state where every
- * subsequent transfer also fails (observed on the very first data transfer
- * after a reset: EISTR = DATA_CRC_ERR | DATA_END_BIT_ERR | AUTO_CMD_ERR,
- * AUTOCMD = 0x0003). The shell's `sd recover` command fixes it, and it does
- * exactly this: CMD12 abort, DAT+CMD software reset, then a full
- * IfxSdmmc_Sd_initModule() re-initialisation.
- *
- * A plain SW_RST_DAT is NOT enough - the host configuration (clock, bus width,
- * DMA type) is lost by the reset, so the module has to be initialised again.
- *
- * Returns TRUE if the controller was successfully re-initialised. */
-static boolean sdmmc_recover_datapath(void)
+ *  Why not IfxSdmmc_sendCommand()?  That helper first waits for
+ *  PSTATE.CMD_INHIBIT / CMD_INHIBIT_DAT to clear.  After a data-phase
+ *  timeout the controller keeps CMD_INHIBIT_DAT=1 and RD/WR_XFER_ACTIVE=1,
+ *  so sendCommand() spins ~1e6 loops and returns timeout without ever
+ *  writing the CMD register.  The SDHCI response to that is the
+ *  CMD_TYPE=abort command (11b), which is allowed while DAT is active and
+ *  makes both the controller and the card leave the data state (verified on
+ *  the board: PSTATE 0x03F70206 -> 0x03F70000, card R1 state 5 -> 4).
+ *  Without this the card stays in SEND_DATA and CMD0/CMD8 during a later
+ *  re-init are ignored (CMD8 returns a bad response). */
+static void sdmmc_abort_cmd12(void)
 {
     Ifx_SDMMC        *p = g_Sdmmc_Mmc.sd.sdmmcSFR;
-    IfxSdmmc_Response rsp;          /* MUST be a real buffer - see note below */
-    uint32            spin;
+    Ifx_SDMMC_CMD      cmd;
+    uint32            t0;
+
+    /* The abort command needs a running card clock.  In the half-reset state
+       left by some failed inits (CLKCTL=0x0004) there is nothing to send;
+       the full host reset in sdmmc_init_module_once() handles that case. */
+    if (!p->CLK_CTRL.B.INTERNAL_CLK_EN || !p->CLK_CTRL.B.SD_CLK_EN)
+    {
+        sdmmc_trace("REC-abort", (uint32)p->CLK_CTRL.U, 0U);
+        return;
+    }
+
+    sdmmc_clear_sticky(p);
+
+    cmd.U = 0U;
+    cmd.B.RESP_TYPE_SELECT   = 3U;  /* 48-bit response + busy check (R1b) */
+    cmd.B.SUB_CMD_FLAG       = 0U;
+    cmd.B.CMD_CRC_CHK_ENABLE = 1U;
+    cmd.B.CMD_IDX_CHK_ENABLE = 1U;
+    cmd.B.DATA_PRESENT_SEL   = 0U;
+    cmd.B.CMD_TYPE           = 3U;  /* abort */
+    cmd.B.CMD_INDEX          = 12U;
+    p->ARGUMENT.U = (uint32)(g_Sdmmc_Mmc.sd.cardInfo.rca << 16);
+    IfxSdmmc_setCommand(p, cmd.U);
+
+    /* wait for command complete, then for the card to release DAT0 (busy) */
+    t0 = sdmmc_stm_ms();
+    while (!IfxSdmmc_isNormalInterruptOccured(p, IfxSdmmc_NormalInterrupt_commandComplete)
+           && ((uint32)(sdmmc_stm_ms() - t0) < 200U)) { }
+    t0 = sdmmc_stm_ms();
+    while (((p->PSTATE_REG.B.CMD_INHIBIT_DAT != 0U) ||
+            (p->PSTATE_REG.B.DAT_LINE_ACTIVE != 0U) ||
+            (((p->PSTATE_REG.U >> 20) & 1U) == 0U))
+           && ((uint32)(sdmmc_stm_ms() - t0) < 500U)) { }
+
+    sdmmc_trace("REC-abort",
+                ((uint32)p->NORMAL_INT_STAT.U << 16) | (uint32)p->ERROR_INT_STAT.U,
+                (uint32)p->PSTATE_REG.U);
+    sdmmc_clear_sticky(p);
+}
+
+/** \brief Recover the controller/card after a failed data transfer.
+ *
+ *  A failed transfer can leave the host with an active data phase and the
+ *  card in SEND_DATA/RECV/PRG.  In that state CMD0/CMD8 are ignored and the
+ *  iLLD sendCommand() cannot even send the CMD12 (see sdmmc_abort_cmd12()),
+ *  so the old recovery loop ended with the card at state 5 and every later
+ *  command failing until an MCU reset.
+ *
+ *  New sequence:
+ *    1. abort the data transfer with a raw CMD12 (CMD_TYPE=abort),
+ *    2. reset the DAT/CMD state machines and wait for self-clear,
+ *    3. full host + card re-initialisation (sdmmc_init_module_once, which
+ *       also waits for SW_RST_ALL to clear before configuring the host),
+ *    4. retry up to 3 rounds; a failed init leaves the host half-configured
+ *       (e.g. CLKCTL=0x0004), the next round starts with a clean abort/reset.
+ *
+ *  Returns TRUE if the card is back in TRAN with the host at 50 MHz 4-bit. */
+static boolean sdmmc_recover_datapath(void)
+{
+    Ifx_SDMMC *p = g_Sdmmc_Mmc.sd.sdmmcSFR;
+    int        attempt;
 
     sdmmc_trace("REC-enter", (uint32)p->NORMAL_INT_STAT.U, (uint32)p->ERROR_INT_STAT.U);
 
-    /* 1. try to abort whatever the card is doing (CMD12)
-     *
-     * BUG FIX (2026-09-21, round 7): this call used to pass NULL_PTR for the
-     * response. IfxSdmmc_sendCommand() -> IfxSdmmc_readResponse() dereferences
-     * it unconditionally for every command that is not CMD0/CMD1
-     * (`response->resp01 = 0;`), so a successful CMD12 wrote to address 0 and
-     * trapped (class 4 data access error): the whole MCU went silent, which
-     * looked like `sd erase` / `sd mkfs` / `sd big` "hanging" with no output.
-     * It only showed up when CMD12 actually completed; while the card is still
-     * busy resetting its data lines CMD12 times out inside sendCommand(), the
-     * response is never touched and the recovery continued normally - which is
-     * why the read probe survived and the shell's own `sd recover` command
-     * (which passes a real buffer) always worked. */
-    (void)IfxSdmmc_sendCommand(p, IfxSdmmc_Command_stopTransmission,
-                               (uint32)(g_Sdmmc_Mmc.sd.cardInfo.rca << 16),
-                               IfxSdmmc_ResponseType_r1b, &rsp);
+    /* 1. stop the card's data phase (no-op if the clock is not running) */
+    sdmmc_abort_cmd12();
 
-    /* 2. reset the data and command paths */
-    p->SW_RST.B.SW_RST_DAT = 1U;
-    p->SW_RST.B.SW_RST_CMD = 1U;
-    for (spin = 0U; (spin < 1000000UL) &&
-                    (p->SW_RST.B.SW_RST_DAT || p->SW_RST.B.SW_RST_CMD); spin++) { }
-    for (spin = 0U; spin < 300000UL; spin++) { }
-    sdmmc_clear_sticky(p);
+    for (attempt = 0; attempt < 3; attempt++)
+    {
+        IfxSdmmc_Status ist;
+        uint32          t0;
 
-    /* 3. full module re-initialisation (restores clock/bus width/DMA type and
-     *    re-identifies the card) */
-    sdmmc_trace("REC-reinit", spin, 0U);
-    return (sdmmc_init_module_once() == IfxSdmmc_Status_success) ? TRUE : FALSE;
+        /* 2. reset the host data/command state machines and wait until the
+              self-clearing SW_RST bits are clear */
+        p->SW_RST.B.SW_RST_DAT = 1U;
+        p->SW_RST.B.SW_RST_CMD = 1U;
+        t0 = sdmmc_stm_ms();
+        while ((p->SW_RST.B.SW_RST_DAT || p->SW_RST.B.SW_RST_CMD) &&
+               ((uint32)(sdmmc_stm_ms() - t0) < 200U)) { }
+        sdmmc_clear_sticky(p);
+
+        if (attempt > 0U)
+        {
+            /* a previous init may have stopped at a bad response while the
+               card was still in a data state: try the abort again now that
+               the host has a running clock */
+            sdmmc_delay_ms(5U);
+            if (!p->SW_RST.B.SW_RST_ALL)
+            {
+                sdmmc_abort_cmd12();
+            }
+        }
+
+        /* 3. full re-init (SW_RST_ALL + 400 kHz identify + 50 MHz HS + prime) */
+        sdmmc_trace("REC-reinit", (uint32)attempt, (uint32)p->CLK_CTRL.U);
+        ist = sdmmc_init_module_once();
+        sdmmc_trace("REC-init", (uint32)ist, (uint32)p->CLK_CTRL.U);
+        if (ist == IfxSdmmc_Status_success)
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 DSTATUS disk_status_sdmmc(BYTE pdrv)
@@ -557,14 +562,25 @@ DSTATUS disk_status_sdmmc(BYTE pdrv)
        idle gap following an R2 command (CMD9). Retry a few times. */
     {
         int tries;
+        IfxSdmmc_CardStatus cst;
         s_stS1 = (int)IfxSdmmc_Status_failure;
         for (tries = 0; tries < 3; tries++)
         {
             volatile uint32_t spin;
-            s_stS1 = (int)sdmmc_send_cmd_send_status(&(g_Sdmmc_Mmc.sd), NULL);
+            cst.U = 0U;
+            s_stS1 = (int)sdmmc_send_cmd_send_status(&(g_Sdmmc_Mmc.sd), &cst);
             if (s_stS1 == (sint32)IfxSdmmc_Status_success)
             {
-                break;
+                /* Only the transfer state (4) is usable.  A card left in
+                   SEND_DATA (5) by an aborted read still answers CMD13 with
+                   R1=0x900|state, so the state field must be checked -
+                   otherwise FatFs sees a ready drive and wedges on the
+                   first data command. */
+                if ((((uint32)cst.U >> 9) & 0xFU) == 4U)
+                {
+                    break;
+                }
+                s_stS1 = (int)IfxSdmmc_Status_failure;
             }
             for (spin = 0; spin < 50000UL; spin++) { }
         }
@@ -638,8 +654,59 @@ static IfxSdmmc_Status sdmmc_init_module_once(void)
     config.interruptConfig.commandTimeoutInterruptEnable   = FALSE;
     config.interruptConfig.dataTimeoutInterruptEnable      = FALSE;
 
+    /* Same sequence as IfxSdmmc_Sd_initModule(), but SW_RST_ALL is awaited
+     * before any configuration register is touched.  The iLLD helper writes
+     * SW_RST_ALL and immediately programs CLK_CTRL / HOST_CTRL2 / HOST_CTRL1;
+     * after a failed transfer the reset takes long enough that those writes
+     * are dropped (observed: CLKCTL=0x0004, HOST1=0x00, HOST2=0x0000 -> no
+     * card clock, CMD0 never completes, card stays wedged until MCU reset). */
     {
-        IfxSdmmc_Status st = IfxSdmmc_Sd_initModule(&(g_Sdmmc_Mmc.sd), &config);
+        Ifx_SDMMC     *p = &MODULE_SDMMC0;
+        IfxSdmmc_Status st;
+        uint32         t0;
+
+        g_Sdmmc_Mmc.sd.sdmmcSFR = p;
+        g_Sdmmc_Mmc.sd.dmaUsed  = config.useDma;
+        g_Sdmmc_Mmc.sd.dmaType  = config.dmaConfig.dmaType;
+
+        IfxSdmmc_enableModule(p);
+        p->SW_RST.U |= 1U;                  /* SW_RST_ALL */
+        t0 = sdmmc_stm_ms();
+        while (p->SW_RST.B.SW_RST_ALL && ((uint32)(sdmmc_stm_ms() - t0) < 200U)) { }
+        sdmmc_delay_ms(1U);
+
+        st = IfxSdmmc_Sd_initHostController(&(g_Sdmmc_Mmc.sd), &config.hostConfig);
+        p->HOST_CTRL1.B.DMA_SEL = config.dmaConfig.dmaType;
+        IfxSdmmc_Sd_configureInterrupt(&(g_Sdmmc_Mmc.sd), &config.interruptConfig);
+        if (config.pins != NULL_PTR)
+        {
+            IfxSdmmc_Sd_setupPins(&(g_Sdmmc_Mmc.sd), config.pins);
+        }
+        sdmmc_trace("INIT-host", (uint32)st, (uint32)p->CLK_CTRL.U);
+
+        /* Give the card a few ms of 400 kHz clock before the first CMD0:
+           right after a SW_RST_ALL + clock switch from 50 MHz the card
+           needs settling time, otherwise CMD8 times out and initCard
+           reports badResponse (observed during recovery). */
+        p->PWR_CTRL.B.SD_BUS_PWR_VDD1 = 1U;
+        p->CLK_CTRL.B.SD_CLK_EN = 1U;
+        sdmmc_delay_ms(5U);
+
+        if (st == IfxSdmmc_Status_success)
+        {
+            st = IfxSdmmc_Sd_initCard(&(g_Sdmmc_Mmc.sd), &config.cardConfig);
+        }
+
+        /* Verify that the host configuration actually stuck; if reset/config
+           writes were lost treat the init as failed so the caller retries. */
+        if ((st == IfxSdmmc_Status_success) &&
+            ((p->CLK_CTRL.B.INTERNAL_CLK_EN == 0U) || (p->CLK_CTRL.B.SD_CLK_EN == 0U) ||
+             (p->HOST_CTRL2.B.HOST_VER4_ENABLE == 0U) ||
+             (p->HOST_CTRL1.B.DMA_SEL != (uint32)config.dmaConfig.dmaType)))
+        {
+            st = IfxSdmmc_Status_failure;
+        }
+        sdmmc_trace("INIT-card", (uint32)st, (uint32)p->CLK_CTRL.U);
 
         /* Prime the data path with one read: without it the first WRITE after
            an initialisation always fails (see sdmmc_prime_datapath()). */
@@ -691,6 +758,35 @@ DSTATUS disk_initialize_sdmmc(BYTE pdrv)
         return STA_NOINIT;
     }
 
+    /* Idempotent re-init: FatFs find_volume()/f_mount(force=1) and a repeated
+     * `sd init` call disk_initialize() even when the host is already up.
+     * Re-running IfxSdmmc_Sd_initModule() on an initialized SDMMC0 fails and
+     * used to clear g_Sdmmc_Inited, breaking the next f_mount with
+     * FR_NOT_READY.  Reuse the live card when it still answers CMD13; if CMD13
+     * fails (busy/wedged) try a card re-identify without re-initialising the
+     * host controller. */
+    if (g_Sdmmc_Inited)
+    {
+        DSTATUS st = disk_status_sdmmc(pdrv);
+        if (!(st & STA_NOINIT))
+        {
+            return st;
+        }
+        /* Card not in TRAN or not answering: abort/reset/re-identify with
+           the full recovery (not just Sdmmc_ReInitCard, which cannot fix a
+           half-configured host or a card stuck in a data state). */
+        if (sdmmc_recover_datapath())
+        {
+            DSTATUS st2 = disk_status_sdmmc(pdrv);
+            if (!(st2 & STA_NOINIT))
+            {
+                return st2;
+            }
+        }
+        /* Recovery failed: drop the cached state and try a full init below. */
+        g_Sdmmc_Inited = FALSE;
+    }
+
     if (sdmmc_init_module_once() != IfxSdmmc_Status_success)
     {
         g_Sdmmc_Inited = FALSE;
@@ -738,27 +834,106 @@ DSTATUS disk_initialize_sdmmc(BYTE pdrv)
     return stat;
 }
 
+/** \brief Explicit recovery entry point for the shell's `sd recover`.
+ *  Aborts a stuck data phase, resets the host and re-identifies the card.
+ *  Returns 0 when the card is back in TRAN at 50 MHz 4-bit. */
+sint32 Sdmmc_Recover(void)
+{
+    if (g_Sdmmc_Inited)
+    {
+        if (sdmmc_recover_datapath())
+        {
+            return 0;
+        }
+        g_Sdmmc_Inited = FALSE;
+    }
+    if (sdmmc_init_module_once() == IfxSdmmc_Status_success)
+    {
+        g_Sdmmc_Inited = TRUE;
+        return 0;
+    }
+    g_Sdmmc_Inited = FALSE;
+    return -1;
+}
+
 /*-----------------------------------------------------------------------*/
 /* Read Sector(s)                                                        */
 /*-----------------------------------------------------------------------*/
 
 /** \brief One ADMA2 multi-block command: build the (chained) descriptor table
- *  and run it. Returns the raw iLLD status. */
+ *  and run it with a time-based timeout and full error-flag checking.
+ *
+ *  Replaces IfxSdmmc_Sd_multiBlockAdma2Transfer(): that helper polls with a
+ *  fixed 1e5 loop count (~15 ms) and ignores EISTR except ADMA_ERR, so a
+ *  card GC stall is misreported as dataError and the card is left wedged
+ *  (see the extended comment at sdmmc_stm_ms()).  Register programming is
+ *  kept identical to the iLLD helper. */
 static IfxSdmmc_Status sdmmc_adma2_transfer_once(BYTE *buff, LBA_t sector, UINT count, boolean isRead)
 {
+    IfxSdmmc_Sd *sd = &g_Sdmmc_Mmc.sd;
+    Ifx_SDMMC   *p  = sd->sdmmcSFR;
+    IfxSdmmc_Response rsp;
+    IfxSdmmc_Status   st;
+    uint32            t0;
+
     if (!sdmmc_build_adma2_descr((uint32 *)(uintptr_t)buff, count))
     {
         return IfxSdmmc_Status_failure;
     }
-    return IfxSdmmc_Sd_multiBlockAdma2Transfer(&(g_Sdmmc_Mmc.sd),
-                                               isRead ? IfxSdmmc_Command_readMultipleBLock
-                                                      : IfxSdmmc_Command_writeMultipleBlock,
-                                               (uint32)sector,
-                                               IFXSDMMC_BLOCK_SIZE_DEFAULT,
-                                               (uint32 *)s_adma2Descr,
-                                               isRead ? IfxSdmmc_TransferDirection_read
-                                                      : IfxSdmmc_TransferDirection_write,
-                                               (uint32)count);
+
+    /* No stale status from a previous command may leak into this transfer. */
+    sdmmc_clear_sticky(p);
+    p->ADMA_ERR_STAT.U = 0U;
+
+    IfxSdmmc_setSystemAddressForDma(p, (uint32)(uintptr_t)s_adma2Descr);
+    p->BLOCKSIZE.B.XFER_BLOCK_SIZE = IFXSDMMC_BLOCK_SIZE_DEFAULT;
+    p->XFER_MODE.B.MULTI_BLK_SEL       = TRUE;
+    p->XFER_MODE.B.BLOCK_COUNT_ENABLE  = 1;
+    IfxSdmmc_setBlockCount(p, count);
+    p->XFER_MODE.B.DMA_ENABLE          = 1;
+    p->XFER_MODE.B.AUTO_CMD_ENABLE     = IfxSdmmc_AutoCmdSelect_cmd12;
+    p->XFER_MODE.B.DATA_XFER_DIR       = isRead ? IfxSdmmc_TransferDirection_read
+                                                : IfxSdmmc_TransferDirection_write;
+
+    st = IfxSdmmc_sendCommand(p,
+                              isRead ? IfxSdmmc_Command_readMultipleBLock
+                                     : IfxSdmmc_Command_writeMultipleBlock,
+                              (uint32)sector, IfxSdmmc_ResponseType_r1, &rsp);
+    if (st != IfxSdmmc_Status_success)
+    {
+        sdmmc_trace("XFER-cmderr", (uint32)rsp.cardStatus.U, (uint32)st);
+        return st;
+    }
+
+    t0 = sdmmc_stm_ms();
+    for (;;)
+    {
+        uint32 err = (uint32)p->ERROR_INT_STAT.U & SDMMC_ERR_ALL_MASK;
+
+        if (IfxSdmmc_isNormalInterruptOccured(p, IfxSdmmc_NormalInterrupt_transferComplete))
+        {
+            if (err != 0U)
+            {
+                return IfxSdmmc_Status_dataError;   /* e.g. auto CMD12 error */
+            }
+            /* Clear transfer complete, DMA interrupt and any other normal flag
+               so the next command starts from a clean NISTR. */
+            IfxSdmmc_clearNormalInterruptAll(p, 0xFFFFU);
+            return IfxSdmmc_Status_success;
+        }
+        if (err != 0U)
+        {
+            return IfxSdmmc_Status_dataError;       /* CMD/DATA/AUTO_CMD error */
+        }
+        if ((p->ADMA_ERR_STAT.U & 0x7U) != 0U)
+        {
+            return IfxSdmmc_Status_dataError;       /* ADMA state / length error */
+        }
+        if ((uint32)(sdmmc_stm_ms() - t0) >= SDMMC_XFER_TIMEOUT_MS)
+        {
+            return IfxSdmmc_Status_dataError;       /* real timeout */
+        }
+    }
 }
 
 /** \brief Data transfer of \p count blocks with chunking + failure recovery.
@@ -850,46 +1025,161 @@ static DRESULT sdmmc_transfer(BYTE *buff, LBA_t sector, UINT count, boolean isRe
  * reads up to 61000000 succeed, 61500000 and above fail, the controller
  * recovers after every failed probe and no card data is touched.
  *
- * The CSD path is still tried first and used whenever it yields a value that
- * is consistent with the identified card, so a future card/board combination
- * that does latch R2 keeps the exact standards-based answer. */
+ * CMD9/CSD is not tried (see Sdmmc_GetCapacitySectors): this IP does not
+ * latch R2, and an R2 command breaks the next data command. */
 IFX_ALIGN(8) static uint32 s_probeBuf[IFXSDMMC_BLOCK_SIZE_DEFAULT / 4U];
 static UINT s_lastProbeCount = 0U;
 
-/** \brief Is a CSD-based capacity plausible for the identified card? */
-static boolean sdmmc_csd_plausible(const sdmmc_csd_t *csd)
-{
-    boolean blockAddr = (boolean)((g_Sdmmc_Mmc.sd.cardCapacity & 0x08U) != 0U);
+/* Short hardware data-timeout for the fallback read probe.  This card
+ * accepts out-of-range reads (R1 OK, card stays in SEND_DATA, no data ever
+ * arrives), so with the normal 2^27 timeout every probe above the end of
+ * the card costs a full second.  TOUT_CNT=4 gives 2^(13+4) TMCLK cycles
+ * (~131 ms at TMCLK=1 MHz), far above a normal 512B read and far below a
+ * card GC pause; the probe confirms a failure with two read+recover rounds. */
+#define SDMMC_PROBE_TOUT_CNT   4U    /* 2^(13+4) timeout ticks */
+#define SDMMC_PROBE_ROUNDS     2
 
-    /* SDHC/SDXC must report CSD v2.0 (and byte addressed cards must not). */
-    if (blockAddr != (boolean)(csd->csd_ver == SD_CSD_CSDVER_2_0))
+/** \brief One read-only LBA probe: TRUE if the card answered with data.
+ *
+ *  A failed read only counts after the host/card were recovered to a known
+ *  good state and the same LBA still fails.  The old code returned FALSE
+ *  immediately when a recovery failed, which marked an in-range LBA as the
+ *  end of the card (the 49152 MiB / 0x06000000 capacity anomaly). */
+static boolean sdmmc_lba_ok(DWORD lba)
+{
+    Ifx_SDMMC *p = g_Sdmmc_Mmc.sd.sdmmcSFR;
+    int        round;
+
+    for (round = 0; round < SDMMC_PROBE_ROUNDS; round++)
     {
-        return FALSE;
+        IfxSdmmc_Status st;
+
+        /* Re-arm the short timeout each round: a recovery re-runs
+           initHostController(), which restores the default TOUT_CNT. */
+        p->TOUT_CTRL.B.TOUT_CNT = SDMMC_PROBE_TOUT_CNT;
+
+        st = sdmmc_adma2_transfer_once((BYTE *)s_probeBuf, (LBA_t)lba, 1U, TRUE);
+        sdmmc_trace("LBA-try", lba, (uint32)st);
+        if (st == IfxSdmmc_Status_success)
+        {
+            return TRUE;
+        }
+
+        /* Recover the datapath and the card state before judging the LBA. */
+        if (!sdmmc_recover_datapath())
+        {
+            sdmmc_trace("LBA-rec", lba, 0U);
+            sdmmc_delay_ms(10U);
+            continue;   /* unclean state: this failure proves nothing */
+        }
+        sdmmc_trace("LBA-rec", lba, 1U);
     }
-    if (csd->capacity < 128U)
+
+    /* Every read failed and every following recovery succeeded: the LBA is
+       really beyond the card capacity.  The last recovery left the host and
+       card clean for the next probe. */
+    return FALSE;
+}
+
+/* Capacity from the on-card partition table / BPB (no out-of-range reads).
+ *
+ * The rev B 64 GB card is GPT partitioned: LBA 1 holds the GPT header whose
+ * BackupLBA (offset 32, 8 bytes LE) is the last LBA of the device, so
+ * capacity = BackupLBA + 1 - the exact physical size without any out-of-range
+ * read (which this card answers by accepting the command and never sending
+ * data, forcing a timeout + recovery every time).  For MBR cards the
+ * partition end is used; for unpartitioned FAT volumes the BPB total-sector
+ * count.  If none is present, Sdmmc_ProbeCapacitySectors() is the fallback. */
+static uint32 sdmmc_rd16le(const BYTE *p)
+{
+    return (uint32)p[0] | ((uint32)p[1] << 8);
+}
+
+static uint32 sdmmc_rd32le(const BYTE *p)
+{
+    return (uint32)p[0] | ((uint32)p[1] << 8) | ((uint32)p[2] << 16) | ((uint32)p[3] << 24);
+}
+
+static boolean sdmmc_sig_eq(const BYTE *p, const char *s, uint32 n)
+{
+    uint32 i;
+
+    for (i = 0U; i < n; i++)
     {
-        return FALSE;
+        if (p[i] != (BYTE)s[i])
+        {
+            return FALSE;
+        }
     }
     return TRUE;
 }
 
-/** \brief One read-only LBA probe: TRUE if the card answered with data. */
-static boolean sdmmc_lba_ok(DWORD lba)
+static boolean sdmmc_cap_from_table(DWORD *outSectors)
 {
-    IfxSdmmc_Status st = sdmmc_adma2_transfer_once((BYTE *)s_probeBuf, (LBA_t)lba, 1U, TRUE);
+    const BYTE *b = (const BYTE *)s_probeBuf;
+    IfxSdmmc_Status st;
+    DWORD cap = 0UL;
+    int   i;
 
+    /* 1. GPT header at LBA 1 */
+    st = sdmmc_adma2_transfer_once((BYTE *)s_probeBuf, (LBA_t)1U, 1U, TRUE);
+    if ((st == IfxSdmmc_Status_success) && sdmmc_sig_eq(b, "EFI PART", 8U))
+    {
+        uint32 lo = sdmmc_rd32le(b + 32);
+        uint32 hi = sdmmc_rd32le(b + 36);
+
+        if ((hi == 0U) && (lo >= 0x000FFFFFUL) && (lo < 0xFFFFFFFFUL))
+        {
+            *outSectors = lo + 1U;
+            return TRUE;
+        }
+    }
+
+    /* 2. MBR partition table (also covers the superfloppy case, where all
+          four entries are empty) */
+    st = sdmmc_adma2_transfer_once((BYTE *)s_probeBuf, (LBA_t)0U, 1U, TRUE);
     if (st != IfxSdmmc_Status_success)
     {
-        /* A rejected (out-of-range) read leaves a sticky error behind; give the
-           controller one recovery + retry so that a merely transient failure is
-           not mistaken for the end of the card. */
-        if (!sdmmc_recover_datapath())
-        {
-            return FALSE;
-        }
-        st = sdmmc_adma2_transfer_once((BYTE *)s_probeBuf, (LBA_t)lba, 1U, TRUE);
+        return FALSE;
     }
-    return (boolean)(st == IfxSdmmc_Status_success);
+    for (i = 0; i < 4; i++)
+    {
+        const BYTE *e = b + 446 + (i * 16);
+        BYTE  type  = e[4];
+        DWORD start = sdmmc_rd32le(e + 8);
+        DWORD size  = sdmmc_rd32le(e + 12);
+
+        if ((type == 0U) || (type == 0xEEU) || (start == 0UL) || (size == 0UL))
+        {
+            continue;
+        }
+        if ((start + size) > cap)
+        {
+            cap = start + size;
+        }
+    }
+    if (cap >= 2048UL)
+    {
+        *outSectors = cap;
+        return TRUE;
+    }
+
+    /* 3. Unpartitioned FAT volume: BPB at LBA 0 */
+    if ((b[0] == 0xEBU) || (b[0] == 0xE9U))
+    {
+        DWORD tot = sdmmc_rd16le(b + 19);
+
+        if (tot == 0UL)
+        {
+            tot = sdmmc_rd32le(b + 32);
+        }
+        if (tot >= 2048UL)
+        {
+            *outSectors = tot;
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 /** \brief Sector count by read probing (see the comment above). 0 = ok.
@@ -900,11 +1190,14 @@ sint32 Sdmmc_ProbeCapacitySectors(DWORD *sectors, UINT *outProbes)
     DWORD hi = 0UL;
     DWORD step;
     UINT  probes = 0U;
+    uint32 savedTout;
 
     if (!g_Sdmmc_Inited || (sectors == NULL))
     {
         return -1;
     }
+
+    savedTout = (uint32)g_Sdmmc_Mmc.sd.sdmmcSFR->TOUT_CTRL.U;
 
     /* Exponential search: 512 MiB steps outward until a read fails. */
     step = 1024UL * 1024UL;                      /* 512 MiB = 1048576 sectors */
@@ -941,6 +1234,9 @@ sint32 Sdmmc_ProbeCapacitySectors(DWORD *sectors, UINT *outProbes)
         }
     }
 
+    /* Restore the normal data timeout (the probe used a short one). */
+    g_Sdmmc_Mmc.sd.sdmmcSFR->TOUT_CTRL.U = (uint8)savedTout;
+
     *sectors         = hi;
     s_cachedSectors  = hi;
     s_cachedValid    = TRUE;
@@ -953,7 +1249,7 @@ sint32 Sdmmc_ProbeCapacitySectors(DWORD *sectors, UINT *outProbes)
     return 0;
 }
 
-/** \brief 0 = capacity came from CMD9/CSD, 1 = from the read probe. */
+/** \brief 0 = CMD9/CSD, 1 = read probe, 2 = GPT/MBR/BPB (see mmc_sdmmc.c). */
 int Sdmmc_GetCapacitySource(void)
 {
     return s_capSource;
@@ -1013,6 +1309,15 @@ DRESULT disk_write_sdmmc(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count)
         return RES_PARERR;
     }
 
+    /* Write-back + invalidate the source buffer before the ADMA2 engine reads
+     * it.  The standalone tc397_sdmmc project kept its buffers in DSPR (which
+     * is not cached) and therefore did not need this; tc397_selftest places
+     * them in cached LMU to save DSPR0, and without the clean the DMA would
+     * fetch stale data from LMU and every read-back verify failed.
+     * CACHEA.WI is a no-op for non-cached (DSPR) addresses, so this is safe
+     * for both placements. */
+    sdmmc_cache_clean((const void *)buff, (uint32_t)count * 512U);
+
     return sdmmc_transfer((BYTE *)(uintptr_t)buff, sector, count, FALSE);
 }
 
@@ -1022,7 +1327,6 @@ DRESULT disk_write_sdmmc(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count)
 
 DRESULT disk_ioctl_sdmmc(BYTE pdrv, BYTE cmd, void *buff)
 {
-    sdmmc_csd_t csd;
     DRESULT res;
 
     if (pdrv)
@@ -1042,30 +1346,19 @@ DRESULT disk_ioctl_sdmmc(BYTE pdrv, BYTE cmd, void *buff)
             break;
 
         case GET_SECTOR_COUNT: /* Get number of sectors on the disk (DWORD) */
-            if (s_cachedValid)
+        {
+            DWORD sec = 0UL;
+            /* Partition table / BPB first, read probe as fallback; CMD9/CSD
+               is never used (this IP does not latch R2 and CMD9 breaks the
+               next data command - see Sdmmc_GetCapacitySectors()). */
+            if (Sdmmc_GetCapacitySectors(&sec, NULL) == 0)
             {
                 /* NOTE: caller may pass a 64-bit LBA_t (FF_LBA64); clear it fully */
-                *(LBA_t *)buff = (LBA_t)s_cachedSectors;
-                res = RES_OK;
-            }
-            else if ((sdmmc_send_cmd_send_csd(&(g_Sdmmc_Mmc.sd), &csd) == (sint32)IfxSdmmc_Status_success)
-                     && sdmmc_csd_plausible(&csd))
-            {
-                *(LBA_t *)buff = (LBA_t)(DWORD)csd.capacity;
-                s_cachedSectors = (DWORD)csd.capacity;
-                s_cachedValid = TRUE;
-                s_capSource = 0;
-                res = RES_OK;
-            }
-            /* This IP does not latch the 136-bit R2 response, so the CSD is
-               normally unusable here (see Sdmmc_ProbeCapacitySectors()). */
-            else if (Sdmmc_ProbeCapacitySectors(&s_cachedSectors, NULL) == 0)
-            {
-                *(LBA_t *)buff = (LBA_t)s_cachedSectors;
-                s_cachedValid = TRUE;
+                *(LBA_t *)buff = (LBA_t)sec;
                 res = RES_OK;
             }
             break;
+        }
 
         case GET_BLOCK_SIZE:   /* Get erase block size in unit of sector (DWORD) */
             /* NOT supported: the CSD-based query (CMD9) back-to-back with other

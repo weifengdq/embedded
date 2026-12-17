@@ -97,7 +97,7 @@ TC397 开发板, 汽车总线评估板:
 
 ### 预编译自测固件（Release，免编译直接烧录）
 
-- **[tc397/hex/tc397_selftest.hex](hex/tc397_selftest.hex)**：`tc397_selftest` GCC13 Release 预编译固件（1,861,744 字节（LF 换行），SHA256 `384bd5b84a58b04505a57529b8b88be724af69ab320dee90a8c02f0b6d2065a6`），**同一份 hex 同时支持原版 Rev A 和 Rev B**（按 ChipID 自动识别）。
+- **[tc397/hex/tc397_selftest.hex](hex/tc397_selftest.hex)**：`tc397_selftest` GCC13 Release 预编译固件（1,867,544 字节（LF 换行），SHA256 `619a636390de885fc086a1aaa61a5b452ee3dbbfb66cba03aa2a43719acda91d`），**同一份 hex 同时支持原版 Rev A 和 Rev B**（按 ChipID 自动识别）。
   - Windows：用 ADS 自带的 `AURIXFlasher.exe` 选择该 hex 烧录；Linux：`aurix_flasher -hex tc397_selftest.hex -id 0 -freq 1000000 -opt off -ver on -start on`。
   - 烧录后调试串口 ASCLIN0（P14.0/P14.1）921600-8N1；`selftest all` 自检、`bench` 板端吞吐、`adc` 看 ADC；网络测试见 [自测工程](#自测工程)。
   - 重新构建：`cd tc397_selftest && ./build.sh build --build-type Release --build-dir build/gcc-rel`（Ubuntu 26.04 + tricore-gcc 13.4.1）。
@@ -1334,13 +1334,21 @@ Return: 0, 0x00000000
 
 ### 2026-12-16 新增：Release 预编译固件与新版 Rev B 实测
 
-* 预编译固件 **[tc397/hex/tc397_selftest.hex](hex/tc397_selftest.hex)**（GCC13 Release，`text 386416 / data 290376 / bss 244844`，SHA256 `384bd5b84a58b04505a57529b8b88be724af69ab320dee90a8c02f0b6d2065a6`），同一份 hex 同时支持原版 Rev A 与新版 Rev B。
+* 预编译固件 **[tc397/hex/tc397_selftest.hex](hex/tc397_selftest.hex)**（GCC13 Release，`text 388524 / data 290376 / bss 244848`，SHA256 `619a636390de885fc086a1aaa61a5b452ee3dbbfb66cba03aa2a43719acda91d`），同一份 hex 同时支持原版 Rev A 与新版 Rev B（2026-12-17 已更新为 TF 卡修复版，见下）。
 * 第二块新版 Rev B 板烧录该 Release 固件：`selftest all` **9 PASS / 0 FAIL / 1 SKIP**（CORE、UART0、ADC、CAN×12、FlexRay A、TLF35584、SD、LAN8651 10BASE-T1S、YT8011AN 1000BASE-T1 全 PASS），`bench`：UART 33678 µs、CAN 6902 frame/s、FlexRay 200 frame/s、SD 2MB 写/读正常。
 * Rev B Release 网络实测（Ubuntu 26.04 + iperf 2.2.1）：
   - 1000BASE-T1（`enp6s0` 192.168.0.1 ↔ 板 192.168.0.100，1000M 转换盒 Master）：`-w 16K` / 默认 / `-w 64K` 均 **424 Mbps**；60 s 稳定 **424 Mbps**，并发 ping 60/60 0% loss，host/板端错误计数 0。
   - 10BASE-T1S（`enx001ec0d1c337` 192.168.1.1，PLCA coordinator id=0 ↔ 板 192.168.1.100 follower id=1）：`-w 32K -M 1024` **8.68 Mbps**、`-w 64K`/默认 **9.05 Mbps**；60 s 稳定 **8.68 Mbps**，并发 ping 60/60 0% loss（满载 avg 13.9 ms / 空闲 0.7 ms）。
   - 注意：在 Ubuntu 主机上测 10BASE-T1S 前需 `sudo nmcli device set enx001ec0d1c337 managed no`，否则 NetworkManager 会在 enx 上启动 DHCP，超时后清掉静态 `192.168.1.1`，看起来像 T1S 链路掉线；`tools/revb_eth_test.py` 已自动处理。
 * 自测的 SD 初始化已改为幂等（`disk_initialize_sdmmc()` 在已初始化时复用现有卡），`selftest sd` / `selftest all` 可在同一上电周期内重复运行，不会再出现第二次 `disk_initialize=0x05` / `f_mount=3` 的误报。
+
+### 2026-12-17 更新：TF 卡间歇写失败 / 卡死 / 容量 49152 MiB 修复
+
+* **现象**：`selftest all` 偶发 `sd : 32 KB write 0 KB/s ... verify=FAIL` → `SD CARD FAIL`；随后 `sd init` 报 `disk_initialize=0x01 NOT READY`，`sd bench`/`sd rm` 报 `DISK_ERR`，`sd reinit -> 4`，`sd free -> NOT_READY`，只能 MCU 复位恢复；`sd info` 偶发把容量读成 49152 MiB（应为 60906 MiB）。
+* **根因**：① iLLD `IfxSdmmc_Sd_multiBlockAdma2Transfer()` 固定 1e5 次轮询（Release 下约 2~5 ms）太短，64GB 卡内部 GC 停顿超过它即误报 `dataError` 并留下脏数据阶段；② 恢复路径缺陷：iLLD `sendCommand()` 在 `CMD_INHIBIT_DAT=1` 时根本发不出 CMD12；`SW_RST_ALL` 未等自清导致时钟/DMA 配置丢失（`CLKCTL=0x0004`、`HOST1=0`）；`SW_RST_ALL` 后切 400 kHz 未等时钟稳定导致 CMD8 超时；③ 本卡越界读不报 OUT_OF_RANGE 而是进入数据态不发数据，卡停在 state=5，且 `disk_status` 只看 CMD13 成功会误报 ready；④ 容量探测在恢复失败时把可读的 96M 判成卡尾（二分第一个中点 0x06000000 = 49152 MiB）；⑤ CMD9/R2 会让下一条数据命令返回 ILLEGAL_COMMAND（本 IP 不锁存 R2）。
+* **修复**（`tc397_selftest/Libraries/FatFS/mmc_sdmmc.c/.h`、`Shell/shell_sd.c`）：自实现 ADMA2 传输（STM 1000 ms 超时 + 全 EISTR/ADMA 错误检查）；raw `CMD12` abort（`CMD_TYPE=abort`）绕过忙等；`SW_RST_ALL` 等待自清 + 校验 host 配置 + initCard 前 5 ms 400 kHz 稳定；恢复最多 3 轮；`disk_status` 检查卡状态必须为 TRAN；容量优先取 GPT/MBR/BPB（本卡 GPT `BackupLBA+1` = 124735488，0 次越界读），读探测保留且加固（短数据超时 + 失败先恢复 + 2 轮确认）；运行时不再发 CMD9；`sd recover` 改走 `Sdmmc_Recover()`；新增 `tools/revb_sd_test.py` 自动回归脚本。
+* **验证**（第二块 rev B 板，新 LF hex `619a6363...` 已烧录）：2 个 DAP 复位周期 × 15 项检查 + 32 MB 连续写 + 150 s 空闲后写入，共 34/34 PASS：`selftest all` 9 PASS/0 FAIL/1 SKIP，`sd bench 4/8` VERIFY-OK，`sd cap probe` 124735488（34 次），越界读后 `sd st` 回到 TRAN 且 `sd init`/`selftest sd` 通过。详见 [tc397_selftest/README.md](tc397_selftest/README.md) 第 17 节。
+
 
 ## 结语
 

@@ -285,6 +285,10 @@ static void sd_print_capacity(Shell *sh)
         {
             shellPrint(sh, "  source: CMD9/CSD v%d\r\n", csdVer);
         }
+        else if (src == 2)
+        {
+            shellPrint(sh, "  source: GPT/MBR/BPB (no LBA probe; 'sd cap probe' measures the card end)\r\n");
+        }
         else
         {
             shellPrint(sh, "  source: read probe (%u CMD17 attempts) - this IP does not latch R2, see 'sd csd'\r\n",
@@ -1626,12 +1630,15 @@ static int sd_cmd_cap(Shell *sh, boolean forceProbe)
                (unsigned long)sectors, (unsigned long)((uint64)sectors / 2048U),
                (double)((uint64)sectors * 512U) / 1073741824.0);
     shellPrint(sh, "  source=%s, %u CMD17 attempts, %lu us total (%lu us/attempt)\r\n",
-               (src == 0) ? "CMD9/CSD" : "read probe", (unsigned)probes,
+               (src == 0) ? "CMD9/CSD" : ((src == 2) ? "GPT/MBR/BPB" : "read probe"), (unsigned)probes,
                (unsigned long)us,
                (unsigned long)((probes != 0U) ? (us / probes) : us));
-    shellPrint(sh, "  last readable LBA 0x%08lX (max) / first rejected LBA 0x%08lX\r\n",
-               (unsigned long)((sectors != 0U) ? (sectors - 1U) : 0U),
-               (unsigned long)sectors);
+    if (src != 2)
+    {
+        shellPrint(sh, "  last readable LBA 0x%08lX (max) / first rejected LBA 0x%08lX\r\n",
+                   (unsigned long)((sectors != 0U) ? (sectors - 1U) : 0U),
+                   (unsigned long)sectors);
+    }
     shellPrint(sh, "  'sd free' shows the mounted FS volume (BPB) - must be <= this\r\n");
     return 0;
 }
@@ -2076,24 +2083,13 @@ static int cmd_sd(int argc, char *argv[])
     }
     if (strcmp(argv[1], "recover") == 0)
     {
-        /* unwedge: CMD12 abort, host DAT/CMD reset, full re-init */
-        IfxSdmmc_Sd *h = Sdmmc_GetHandle();
-        IfxSdmmc_Response rsp;
-        DSTATUS ds;
-        shellPrint(sh, "CMD12 abort...\r\n");
-        (void)IfxSdmmc_sendCommand(h->sdmmcSFR, IfxSdmmc_Command_stopTransmission,
-                                   0, IfxSdmmc_ResponseType_r1b, &rsp);
-        h->sdmmcSFR->SW_RST.B.SW_RST_DAT = 1;
-        h->sdmmcSFR->SW_RST.B.SW_RST_CMD = 1;
-        {
-            volatile uint32_t spin;
-            uint32_t to = 1000000UL;
-            while ((h->sdmmcSFR->SW_RST.B.SW_RST_DAT || h->sdmmcSFR->SW_RST.B.SW_RST_CMD) && to--) { }
-            for (spin = 0; spin < 300000UL; spin++) { }
-        }
-        ds = disk_initialize(0);
-        shellPrint(sh, "re-init ds=0x%02X\r\n", (unsigned)ds);
-        return (ds & STA_NOINIT) ? -1 : 0;
+        /* unwedge: abort CMD12 + host reset + full re-init (mmc_sdmmc.c) */
+        sint32 rc;
+        shellPrint(sh, "recover: abort CMD12, host reset, re-identify card...\r\n");
+        rc = Sdmmc_Recover();
+        shellPrint(sh, "recover -> %d (disk_status=0x%02X)\r\n", (int)rc,
+                   (unsigned)disk_status(0));
+        return (rc == 0) ? 0 : -1;
     }
     if (strcmp(argv[1], "diag") == 0)
     {

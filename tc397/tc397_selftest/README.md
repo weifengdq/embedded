@@ -15,7 +15,8 @@
 > **rev B 新板说明（2026-12-16）**：第 1~14 节记录的是旧板 **rev A**
 > （SAK-TC397XX-256F300S BD，ChipID 0xAF239793，32GB TF 卡）的数据，保留作历史参考；
 > 新板 **rev B**（SAL-TC397XXP-256F300S BD，ChipID 0x8F239793，64GB FAT32 TF 卡，
-> AN23 分压 R36 1K→2K）的适配、实测与 SD 诊断见 **第 15 节**。
+> AN23 分压 R36 1K→2K）的适配、实测与 SD 诊断见 **第 15 节**；Release 固件/双版本见 **第 16 节**；
+> 2026-12-17 TF 卡写超时/卡死/容量 49152 MiB 根因修复见 **第 17 节**。
 
 ---
 
@@ -1158,7 +1159,7 @@ flock /tmp/tc397_bench.lock bash -lc '
 
 ### 15.6 已知问题 / 未决项 / 风险
 
-* **SD 间歇性写失败（风险）**：1/9 次 `sd bench 4` 在 3800/4096KB 报 `DISK_ERR`，重试恢复；
+* **SD 间歇性写失败（2026-12-17 已定位并修复，见 §17）**：1/9 次 `sd bench 4` 在 3800/4096KB 报 `DISK_ERR`，重试恢复；
   未复现固定条件，不排除卡内部 GC/写超时或 64GB 卡本身问题；建议后续换卡对比/长稳测试。
 * **SD 写性能**：64GB 卡 32KB 缓冲持续写 7.0~8.6 MB/s、单 32KB 4.4~5.0 MB/s，低于旧 32GB
   卡；读 16.2 MB/s；属卡特性，固件无进一步优化项（ADMA 分块/缓冲/时钟均已验证）。
@@ -1201,3 +1202,75 @@ flock /tmp/tc397_bench.lock bash -lc '
 * 新板 T1S 偶发 `SPI timeouts=2` 自动恢复，第一块板为 0；建议后续长稳观察。
 * 1000T1 Release selftest 424 Mbps 高于 Debug 343 Mbps，但低于 `tc397_lwip_iperf` Release 的 574~575 Mbps（不同 lwIP 配置/单流实现），均非 PHY 线速上限。
 * rev A 原版板本次未接，硬件兼容性依据代码路径（ChipID 自动 ×11/×6、FlexRay A-only 默认）和 2026-09-15~22 旧板实测；如接原版板请复测 `selftest all` 与 `adc`。
+* **2026-12-17 更新**：SD 间歇写失败（iLLD 固定轮询超时过短）、失败后卡死（恢复路径缺陷）与容量偶发 49152 MiB 已定位并修复，Release hex 已更新；详见 §17。
+
+---
+
+## 17. 2026-12-17 第三轮：TF 卡间歇写失败 / 卡死 / 容量 49152 MiB 的根因修复（Release hex 更新）
+
+### 17.1 现象（2026-12-17 上午，第二块 rev B 板 + 64GB FAT32 卡）
+
+* `selftest all`：`sd : init=0x00 mount=OK capacity=60906 MiB (LBA probe)`，随后 `32 KB write 0 KB/s read 0 KB/s verify=FAIL` → `SD CARD FAIL`。
+* 紧接着 `sd init` 返回 `disk_initialize(0) -> 0x01 (NOT READY - no card?)`；`sd info` 显示 `memInit=0 f2=0 f8=0`、`CLKCTL=0x0004`。
+* 重启后 `sd init` 成功（60906 MiB / FAT32），但 `sd bench` 首次 `f_open(0:/BENCH.BIN,W)` 即 `DISK_ERR`；`sd ls` 可见 0 字节 `BENCH.BIN`/`STEST.TMP`；`sd rm` 也 `DISK_ERR`；`sd reinit -> 4`；`sd free -> f_getfree NOT_READY(3)`。
+* 另有容量异常：`sd info` 偶发读到 **49152 MiB**（100663296 扇区），同一上电周期后又读回 60906 MiB。
+* 本地复现（`sd dbg on`）：`sd bench 4` 在 88 KB / 2408 KB / 3992 KB 等不同位置 `write FAILED ... DISK_ERR`；失败后 `sd init` / `sd recover` / `sd reinit` / `selftest` 全部无法自愈，只有 MCU 复位（DAP/掉电）能恢复；`sd raw r 124735488 1`、`sd exp r 124735488` 也会把卡留在不可用状态。
+
+### 17.2 根因（均已实测确认）
+
+1. **写数据阶段超时阈值过短（写失败主因）**：iLLD `IfxSdmmc_Sd_multiBlockAdma2Transfer()` 用固定 `IFXSDMMC_TIMEOUT_1E5` 次轮询等 `XFER_COMPLETE`，只检查 ADMA error 位；Release(-O3) 下有效超时只有约 2~5 ms（Debug 约 15 ms）。64GB 卡持续写 3.3~5 MB/s，内部 GC 时 8 KB/32 KB 写会停顿超过该阈值 → 误报 `dataError(13)`；此时 `ADMA_ERR_STAT[2:0]=0`、`EISTR=0`（无 CRC/线路错误）。把单命令降到 4 块（2 KB，`sd lim 4`）仍复现，排除大块/信号完整性/接触问题；所有抓到的失败 EISTR 均无 `DATA_CRC`/`CMD_CRC`/`END_BIT`。
+2. **失败后的恢复路径三重缺陷**：
+   - a) `sdmmc_recover_datapath()` 先调 `IfxSdmmc_sendCommand(CMD12)`。该函数写 CMD 前会等 `PSTATE.CMD_INHIBIT / CMD_INHIBIT_DAT` 清零；数据阶段超时后 host 仍保持 `CMD_INHIBIT_DAT=1 / RD_XFER_ACTIVE=1`（PSTATE=0x03F70206），于是忙等 1e6 次直接返回 timeout(6)，**CMD 寄存器根本没写**，CMD12 实际未发出（`REC-c12:00000006 03F70206`）。
+   - b) 随后 `IfxSdmmc_Sd_initModule()` 写 `SW_RST_ALL=1` 后不等自清就写 `CLK_CTRL/HOST_CTRL2/HOST_CTRL1`；异常后复位变慢，配置写入被吞（实测 `CLKCTL=0x0004`、`HOST1=0x00`、`HOST2=0x0000`，只剩晚写的 `SD_CLK_EN=1`）→ 没有 SD 时钟 → CMD0 等不到完成标志 → init 返回 4。且 `g_Sdmmc_Inited` 仍为 TRUE，后续 `disk_initialize()` 的幂等分支只调 `Sdmmc_ReInitCard()`（仅重识别卡、不重配 host），所以 `sd init`/`sd recover`/`selftest` 都无法自愈，只能 MCU 复位。
+   - c) 即使 host 配置正确，`SW_RST_ALL` 后从 50 MHz 切回 400 kHz 立刻发 CMD0/CMD8，卡在时钟切换后需要数 ms 稳定时间；否则 CMD8 无响应（`EISTR.CMD_TOUT`、RESP01=0），而本 IP 在命令超时时也会置 commandComplete，iLLD 读回过期 RESP01 判成 `badResponse(7)`。实测在 `IfxSdmmc_Sd_initCard()` 前先给 400 kHz 时钟 5 ms 后恢复成功。
+3. **越界读让卡停在 SEND_DATA(state=5)**：本卡对越界 CMD17/CMD18 **不报** OUT_OF_RANGE（R1=0x00000900 正常），而是接受命令进入数据态却永远不发数据 → 数据超时。卡在 state=5 时只应答 CMD13，CMD0/CMD8 不会被正确识别；`disk_status_sdmmc()` 原先只看 CMD13 是否成功（state=5 时 R1 无错误位），误报 ready，FatFs 继续挂载/读写失败。
+4. **容量 49152 MiB 假值**：`Sdmmc_ProbeCapacitySectors()` 二分搜索第一个中点是 `0x06000000`（49152 MiB）。旧 `sdmmc_lba_ok()` 在读失败且 **recovery 失败** 时直接返回 FALSE（不再重试同一 LBA），于是可读的 96M 被误判为卡尾，二分收敛到 hi=0x06000000（总探测次数恰好仍为 34，与正常一致）。根因同样是 (2) 的恢复失败；不是 48 GiB 卡或固定坏块，DAP 复位后同一卡稳定读到 124735488 扇区。
+5. **CMD9/R2 会破坏下一条数据命令**：本 IP 不锁存 R2，但 `Sdmmc_GetCapacitySectors()`/`disk_ioctl(GET_SECTOR_COUNT)` 原先仍先试 CMD9；实测 CMD9 之后第一条 CMD18 被卡以 `R1=0x00400900`（ILLEGAL_COMMAND）拒绝并让 host 进入数据态 → 级联超时。既然 R2 不可用，运行时不再发 CMD9（`sd csd` 仅保留为手动诊断）。
+
+### 17.3 修复内容（`tc397_selftest`）
+
+| 文件 | 改动 |
+| --- | --- |
+| `Libraries/FatFS/mmc_sdmmc.c` | 自实现 ADMA2 传输 `sdmmc_adma2_transfer_once()`：寄存器编程同 iLLD，但用 STM0 时间基准 **1000 ms** 超时，轮询同时检查 `EISTR[12:0]` 全部错误位与 `ADMA_ERR_STAT[2:0]`，完成时清全部 NISTR；保留失败快照给 `sd regs`。 |
+| 同上 | 新增 `sdmmc_abort_cmd12()`：直接写 CMD 寄存器发 `CMD12, CMD_TYPE=abort(3), R1b`（绕过 iLLD 的忙等），等命令完成与 DAT0 释放。 |
+| 同上 | 重写 `sdmmc_recover_datapath()`：abort CMD12 → `SW_RST_DAT/CMD` 等自清 → 清 sticky → `sdmmc_init_module_once()`；最多 3 轮，失败轮先延时再 abort。 |
+| 同上 | 重写 `sdmmc_init_module_once()`：按 iLLD 顺序调用 `IfxSdmmc_enableModule` / `SW_RST_ALL`（等自清+1 ms）/ `IfxSdmmc_Sd_initHostController` / DMA_SEL / 中断 / pins / `IfxSdmmc_Sd_initCard`；initCard 前开 PWR/SD_CLK 并等 **5 ms** 400 kHz 时钟稳定；成功后校验 `CLK_CTRL`/`HOST_VER4`/`DMA_SEL`。 |
+| 同上 | `disk_status_sdmmc()`：CMD13 同时取卡状态，必须 `CURRENT_STATE==4 (TRAN)` 才算 ready；`disk_initialize_sdmmc()` 在已初始化但状态异常时走完整 `sdmmc_recover_datapath()`，恢复失败清 `g_Sdmmc_Inited` 回退全量 init。 |
+| 同上 | 容量：新增 `sdmmc_cap_from_table()`（GPT `BackupLBA+1` → 否则 MBR 分区 end → 否则 LBA0 FAT BPB `TotSec` → 否则读探测），常规 `sd init`/`selftest` 不再做越界读；读探测保留并加固：探测期间临时 `TOUT_CNT=4` 让越界读快速失败、结束恢复；`sdmmc_lba_ok()` 每次失败先恢复再重试，连续 2 轮「读失败+恢复成功」才判卡尾，恢复失败不污染 hi。删除驱动内 CMD9/CSD 解析死代码。 |
+| 同上 | 新增 `Sdmmc_Recover()`（供 shell `sd recover` 调用）。 |
+| `Libraries/FatFS/mmc_sdmmc.h` | 声明 `Sdmmc_Recover()`；注释更新。 |
+| `Shell/shell_sd.c` | `sd recover` 改为调用 `Sdmmc_Recover()`（abort+host reset+重识别）；`sd info`/`sd cap` 显示容量来源 `GPT/MBR/BPB` 或 `read probe`（`sd cap probe` 强制读探测）。 |
+| `tools/revb_sd_test.py`（新增） | 自动复位 + 多轮 TF 卡回归：`selftest all`、`sd bench 4/8`、`sd cap probe`、越界读恢复、256 KB 读写校验、可选写入压力与空闲后写入。 |
+
+### 17.4 验证结果（2026-12-17，第二块 rev B 板，LF Release hex `619a6363...`）
+
+自动回归命令（持 `/tmp/tc397_bench.lock`）：
+```bash
+flock /tmp/tc397_bench.lock python3 tools/revb_sd_test.py --cycles 2 --stress-mb 32 --idle-sec 150 --log temp/cur_final_sdtest.log
+```
+
+* **2 个上电周期**（每轮先 DAP 复位）：每轮 15 项检查全部 PASS（两轮 + 压力 + 空闲共 **34/34**）：
+  - `sd init`：`disk_initialize=0x00`、`f_mount=OK`、`Capacity: 124735488 sectors = 60906 MiB`（来源 `GPT/MBR/BPB`，0 次 LBA 探测）、FAT32；
+  - `selftest all`：**9 PASS / 0 FAIL / 1 SKIP -> OVERALL PASS**，SD 32 KB 写 4.5~4.8 MB/s / 读 18.2 MB/s verify OK；
+  - `sd bench 4` / `sd bench 8`：写 3.3 MB/s、读 12.7 MB/s，VERIFY-OK；
+  - `sd cap probe`（强制读探测）：`124735488 sectors`，34 次 CMD17，`first rejected LBA 0x076F5000`，耗时约 0.8 s；
+  - 越界读 `sd raw r 124735488 1`：预期 `disk_read -> 1`；3 次恢复全部成功（`REC-abort -> REC-reinit -> INIT-card=0 -> PRIME=0`），随后 `sd st` state=4 (TRAN)、`sd init` OK、`selftest sd` PASS；
+  - `sd write/read/rm 0:/SDTEST.BIN 256`：写 2.9 MB/s、读 12.2 MB/s VERIFY-OK；`sd regs` NISTR/EISTR=0。
+* **写入压力 32 MB**（4 × `sd bench 8`）：全部 OK + VERIFY-OK（写 3.3~3.4 MB/s，读 12.7 MB/s）。
+* **空闲 150 s 后**：`sd init` / `selftest sd` / `sd bench 4` 全部 PASS（旧固件曾空闲约 3.8 分钟后首笔 88 KB 写失败）。
+* 另外手工验证：`sd recover` 在 `sd exp r 124735488` 后返回 0 并恢复 TRAN（`temp/cur_t9_c.log`）；`sd cap` 缓存值/来源显示正常；`sd init`+`sd cap`+`sd bench 4`+`selftest all` 整段约 2.6 s（`temp/cur_t12.out`）。
+* 证据日志（`tc397/temp/`，不进 git）：`cur_final_sdtest.log`、`cur_final_build.log`、`cur_final_hex_flash.log`、`cur_t9_a/b/c.log`、`cur_t12_a/b/c.log`。
+
+### 17.5 Release 预编译固件（已更新）
+
+* clean 构建：`cd tc397_selftest && export PATH=/opt/tricore-gcc/bin:$PATH && ./build.sh clean --build-dir build/gcc-rel && ./build.sh build --build-type Release --build-dir build/gcc-rel`；`text 388524 / data 290376 / bss 244848`。
+* `tc397/hex/tc397_selftest.hex` 已更新并规范化为 LF：**1,867,544 字节 / 42,470 行**，SHA256 `619a636390de885fc086a1aaa61a5b452ee3dbbfb66cba03aa2a43719acda91d`；已实际烧录到板子（AURIXFlasher Loading/Erase/Program/Verify 全 Pass）并完成上述回归。
+
+### 17.6 注意 / 未决
+
+* 以上根因针对本块 rev B 板 + 64GB 卡；驱动修改（超时、恢复、容量来源）是通用逻辑，理论上兼容 Rev A 32GB 卡，但本轮未接原版 Rev A 板复测。
+* `tc397_sdmmc` 独立工程已同步同一份 `mmc_sdmmc.c/.h` 与 `shell_sd.c`（`sd recover`/`sd cap` 来源显示），GCC Debug 构建并上板冒烟通过：`sd init` 60906 MiB（GPT/MBR/BPB）、`sd cap probe` 124735488（34 次）、`sd bench 4` VERIFY-OK、越界读后 `sd st` 回 TRAN、`sd recover` 返回 0、再跑 `sd bench 4` 通过；测完已恢复 `tc397_selftest` Release hex（日志 `temp/cur_sdmmc_test.log`）。
+* 卡侧因素（该 64GB 卡写 3.3~5 MB/s 且 GC 停顿较长）是触发条件；若换用更慢/更差的卡，1000 ms 软件超时与恢复逻辑可兜底，但极端情况下仍可能超时失败（会走恢复并重试，不再卡死）。
+* `sd raw`/`sd exp` 的越界读仍会先失败再恢复（预期行为），仅用于诊断；`sd csd` 仍可能让随后的数据命令失败（本 IP 不锁存 R2），不要在日常读写前使用。
+* 未做整卡写满/长时间（小时级）稳定性测试（按约束单次测试 <10 分钟）；已做 32 MB 连续写 + 2 次复位 + 150 s 空闲后写入。
+* 若卡无 GPT/MBR/BPB（空白卡），`Sdmmc_GetCapacitySectors()` 回退到读探测（`sd cap probe` 同）；`sd mkfs` 会用该值。
